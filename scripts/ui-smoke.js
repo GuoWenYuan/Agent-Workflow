@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 
 // Playwright is an optional development tool, not an application dependency.
 const { chromium } = process.env.WORKFLOW_PLAYWRIGHT
@@ -12,6 +13,14 @@ const { chromium } = process.env.WORKFLOW_PLAYWRIGHT
 const dir = await mkdtemp(join(tmpdir(), 'workflow-ui-'));
 const child = spawn(process.execPath, ['server/index.js'], { cwd: resolve('.'), env: { ...process.env, WORKFLOW_PORT: '4311', WORKFLOW_DATA_DIR: dir }, windowsHide: true, stdio: 'pipe' });
 let browser;
+const modelServer = http.createServer(async (req,res)=>{
+  res.setHeader('Content-Type','application/json');
+  if(req.url==='/v1/models')return res.end(JSON.stringify({data:[{id:'local-model'}]}));
+  let raw='';for await(const chunk of req)raw+=chunk;
+  if(JSON.parse(raw).stream){res.setHeader('Content-Type','text/event-stream');res.write('data: {"choices":[{"delta":{"content":"本机测试输出"}}]}\n\n');await new Promise(r=>setTimeout(r,1200));res.end('data: [DONE]\n\n');}
+  else res.end(JSON.stringify({choices:[{message:{content:'本机测试输出'}}]}));
+});
+await new Promise(r=>modelServer.listen(0,'127.0.0.1',r));
 try {
   for (let n=0;n<100;n++) { try { const r=await fetch('http://127.0.0.1:4311/api/state'); if(r.ok) break; } catch{} await new Promise(r=>setTimeout(r,100)); }
   browser = await chromium.launch({ headless: true, ...(process.env.WORKFLOW_BROWSER ? { executablePath: process.env.WORKFLOW_BROWSER } : {}) });
@@ -83,13 +92,53 @@ try {
   assert(await page.locator('#harnessFields').isVisible());
   assert(!await page.locator('#apiFields').isVisible());
   await page.locator('[data-action=close]').click();
+  await page.locator('[data-action=editConnection]').click();
+  await page.locator('#apiPreset').selectOption('anthropic');
+  assert.equal(await page.locator('[name=protocol]').inputValue(),'anthropic');
+  assert.equal(await page.locator('[name=baseUrl]').inputValue(),'https://api.anthropic.com/v1');
+  await page.locator('#apiPreset').selectOption('custom');
+  await page.locator('[name=name]').fill('本机模型测试');
+  await page.locator('[name=baseUrl]').fill(`http://127.0.0.1:${modelServer.address().port}/v1`);
+  await page.locator('[data-action=fetchModels]').click();
+  await page.getByText('1 个模型；在模型框中选择或填写').waitFor();
+  assert(await page.locator('dialog').isVisible());
+  await page.locator('[name=model]').fill('local-model');
+  await page.locator('dialog button[type=submit]').click();
+  await page.locator('.card').filter({hasText:'本机模型测试'}).locator('[data-action=testConnection]').click();
+  await page.getByText('接入测试通过；仅代表报告中验证的能力。').waitFor();
+  await page.locator('.card').filter({hasText:'本机模型测试'}).locator('[data-action=copyConnection]').click();
+  await page.getByRole('heading',{name:'编辑接入',exact:true}).waitFor();
+  assert.equal(await page.locator('dialog [name=name]').inputValue(),'本机模型测试 · 副本');
+  await page.locator('[data-action=close]').click();
+  await page.locator('[data-action=navigate][data-view=employees]').click();
+  await page.locator('[data-action=editEmployee][data-id]').first().click();
+  const employeeId=await page.locator('dialog [name=id]').inputValue();
+  await page.locator('dialog [name=connectionId]').selectOption({label:'本机模型测试'});
+  await page.locator('dialog button[type=submit]').click();
+  await page.locator('[data-action=navigate][data-view=projects]').click();
+  await page.locator(`.conversation[data-action=staff][data-id="${employeeId}"]`).click();
+  await page.getByRole('textbox',{name:'消息输入框',exact:true}).fill('验证状态提示');
+  await page.getByRole('textbox',{name:'消息输入框',exact:true}).press('Enter');
+  await page.locator('.activity-strip').waitFor();
+  assert(await page.locator('.avatar-spinner').count()>0);
+  await page.getByText('本机测试输出',{exact:true}).waitFor();
+  await page.locator('.activity-strip').waitFor({state:'detached'});
+  await page.locator('[data-action=navigate][data-view=employees]').click();
+  await page.locator(`[data-action=deleteEmployee][data-id="${employeeId}"]`).click();
+  await page.getByRole('button',{name:'取消',exact:true}).click();
+  assert.equal(await page.locator('[data-action=deleteEmployee]').count(),5);
+  await page.locator(`[data-action=deleteEmployee][data-id="${employeeId}"]`).click();
+  await page.getByRole('button',{name:'确认删除',exact:true}).click();
+  await page.locator(`[data-action=deleteEmployee][data-id="${employeeId}"]`).waitFor({state:'detached'});
+  assert.equal(await page.locator('[data-action=deleteEmployee]').count(),4);
   await page.setViewportSize({width:390,height:844});
   await page.locator('[data-action=navigate][data-view=projects]').click();
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth > window.innerWidth),false);
   const unauthorized=await fetch('http://127.0.0.1:4311/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   assert.equal(unauthorized.status,403);
   assert.deepEqual(errors,[]);
-  console.log('UI smoke passed: create project, five approval gates, task cards, initialization package, connection form, mobile layout and request authentication.');
+  console.log('UI smoke passed: approval workflow, model presets/discovery/copy, real mock API streaming activity, confirmed employee deletion, mobile layout and authentication.');
 } finally {
+  await new Promise(r=>{modelServer.close(r);modelServer.closeAllConnections();});
   await browser?.close(); child.kill(); await new Promise(r=>setTimeout(r,500)); await rm(dir,{recursive:true,force:true});
 }

@@ -18,6 +18,60 @@ export class Engine {
     const c = this.store.state.connections.find(c => c.id === e?.connectionId);
     if (!c || !c.tested) throw new Error(`${e?.name ?? '员工'} 的接入未测试通过`); return c;
   }
+  async invoke(e, connection, prompt, options = {}) {
+    if (!this.store.state.employees.some(employee => employee.id === e.id)) throw new Error('员工已删除，请重新分配负责人');
+    if (this.store.activity.has(e.id)) throw new Error(`${e.name} 正在工作，请等待本次调用完成`);
+    const controller = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    const activity = { employeeId: e.id, projectId: options.projectId ?? null, taskId: options.taskId ?? null, kind: options.kind ?? 'chat', provider: connection.type, phase: 'waiting', startedAt: Date.now(), lastOutputAt: null, outputChars: 0, controller };
+    this.store.activity.set(e.id, activity); let lastBroadcast = 0;
+    this.broadcast(this.store.publicState());
+    try {
+      const output = await callProvider(connection, this.store.secrets[connection.id], prompt, { ...options, signal, onProgress: chunk => {
+        activity.phase = 'receiving'; activity.lastOutputAt = Date.now(); activity.outputChars += chunk.length;
+        options.onProgress?.(chunk);
+        if (Date.now() - lastBroadcast > 200) { lastBroadcast = Date.now(); this.broadcast(this.store.publicState()); }
+      } });
+      if (signal.aborted || !this.store.state.employees.some(employee => employee.id === e.id)) throw new Error('调用已停止，未接纳后续回复');
+      return output;
+    } catch (error) {
+      if (!signal.aborted) {
+        const text = `调用失败：${this.store.redact(error.message)}`;
+        if (options.projectId) this.message(this.project(options.projectId), e.name, text);
+        else (this.store.state.employeeChats[e.id] ??= []).push({ id: id(), actor: '系统', text, type: 'event', at: Date.now() });
+        await this.save();
+      }
+      throw error;
+    } finally {
+      if (this.store.activity.get(e.id) === activity) this.store.activity.delete(e.id);
+      this.broadcast(this.store.publicState());
+    }
+  }
+  async deleteEmployee(employeeId, confirmed) {
+    if (confirmed !== true) throw new Error('删除员工需要确认');
+    const employee = this.store.state.employees.find(e => e.id === employeeId);
+    if (!employee) throw new Error('员工不存在或已经删除');
+    const activity = this.store.activity.get(employeeId);
+    activity?.controller.abort();
+    if (activity) activity.phase = 'stopping';
+    (this.store.state.deletedEmployees ??= []).push({ ...employee, deletedAt: Date.now() });
+    this.store.state.employees = this.store.state.employees.filter(e => e.id !== employeeId);
+    for (const preset of this.store.state.presets) preset.employeeIds = preset.employeeIds.filter(id => id !== employeeId);
+    for (const p of this.store.state.projects) {
+      if (!p.employeeIds.includes(employeeId)) continue;
+      p.employeeIds = p.employeeIds.filter(id => id !== employeeId);
+      const unfinished = p.tasks.filter(t => t.employeeId === employeeId && !['done', 'cancelled'].includes(t.status));
+      if (unfinished.length || activity?.projectId === p.id) {
+        if (!['completed', 'cancelled'].includes(p.status)) await this.pause(p);
+        for (const t of unfinished) { t.status = 'blocked'; t.employeeName = employee.name; t.employeeId = null; t.stage = '负责人已删除，待重新分配'; }
+        for (const a of p.approvals) if (['pending', 'deferred'].includes(a.status) && (['start', 'continue', 'change', 'submit'].includes(a.kind) || unfinished.some(t => t.id === a.taskId))) a.status = 'superseded';
+      }
+      for (const t of p.tasks) if (t.employeeId === employeeId) t.employeeName = employee.name;
+      for (const a of p.approvals) if (a.employeeId === employeeId && ['pending', 'deferred'].includes(a.status)) a.status = 'superseded';
+      this.message(p, '系统', `${employee.name} 已由用户确认删除。历史成果与记录保留；未完成任务需重新分配负责人。`);
+    }
+    await this.save();
+  }
   createProject(input) {
     const employeeIds = [...new Set(input.employeeIds ?? [])];
     const p = { id: id(), name: String(input.name ?? '').trim(), directory: String(input.directory ?? '').trim(), goal: String(input.goal ?? '').trim(), employeeIds, status: 'draft', createdAt: Date.now(), tasks: [], messages: [], approvals: [], decisions: [], knowledge: [], artifacts: [], usage: { calls: 0, executionMs: 0 }, limits: { calls: input.maxCalls ? Number(input.maxCalls) : null, concurrent: 1, runWindow: null }, taskLimits: { ...this.store.state.settings }, mode: input.mode === 'code' ? 'code' : 'documents' };
@@ -91,6 +145,7 @@ export class Engine {
       p.status = 'completed'; this.message(p, '系统', '用户已接受交付，项目完成。可提炼经验或保存工作流模板。'); await this.save();
     } else if (a.kind === 'memory') {
       const e = this.store.state.employees.find(e => e.id === a.employeeId);
+      if (!e) throw new Error('员工已删除');
       e.knowledge.push({ id: id(), text: a.body, projectId: p.id, at: Date.now() }); await this.save();
     }
   }
@@ -120,7 +175,7 @@ export class Engine {
           p.status = 'blocked'; this.message(p, '产品经理', '调用预算已达到上限。成果已保存，请修改限制后明确继续。'); await this.save(); break;
         }
         const e = this.store.state.employees.find(e => e.id === t.employeeId), connection = this.connection(e);
-        const busy = this.store.state.projects.some(other => other.id !== p.id && other.tasks.some(x => x.employeeId === e.id && x.status === 'running'));
+        const busy = this.store.activity.has(e.id) || this.store.state.projects.some(other => other.id !== p.id && other.tasks.some(x => x.employeeId === e.id && x.status === 'running'));
         if (busy) { p.status = 'paused'; this.message(p, '产品经理', `${e.name} 正在其他项目工作，本项目已排队等待。请在其完成后继续。`); await this.save(); break; }
         t.status = 'running'; const start = Date.now(); let lastProgress = start, raw = '';
         this.updateReport(p, t, `任务理解：${t.goal}\n实现方式：${t.method}\n当前：准备执行；尚无已验证成果。`);
@@ -135,11 +190,12 @@ export class Engine {
           const upstream = p.tasks.filter(x => t.dependencies.includes(x.id)).map(x => `${x.name}\n${x.report}`).join('\n');
           const prompt = `项目：${p.name}\n目标：${p.goal}\n角色：${e.role}，${e.name}\n规范：${e.instructions}\n任务：${t.name}\n实现方式：${t.method}\n生效决定：${p.decisions.map(d => d.text).join('\n')}\n项目知识：${p.knowledge.map(k => k.text).join('\n')}\n员工经验：${e.knowledge.map(k => k.text).join('\n')}\n上游交接：${upstream}\n重要：不得 commit、merge、push、部署或修改主目录；代码模式只能在给定工作区修改文件。重要方案变更输出 REQUEST_DECISION，并说明建议与影响；不要继续扩大范围。Reviewer 最后一行输出 REVIEW_PASS 或 REVIEW_CHANGES 或 REVIEW_BLOCKED，附可核实证据。报告包含方法、依据、进度、验证、问题、下一步。API 没有工具时只提供文本，不得声称写入文件或运行测试。`;
           p.usage.calls++;
-          output = await callProvider(connection, this.store.secrets[connection.id], prompt, {
+          output = await this.invoke(e, connection, prompt, {
+            projectId: p.id, taskId: t.id, kind: 'task',
             cwd: p.git?.workspace ?? p.directory, signal: controller.signal,
             timeoutMs: p.taskLimits.executionMinutes * 60000,
             onProgress: chunk => { lastProgress = Date.now(); raw = (raw + this.store.redact(chunk)).slice(-16000); t.liveOutput = raw; },
-            onUsage: usage => { p.usage.modelTokens = (p.usage.modelTokens ?? 0) + (usage?.total_tokens ?? 0); }
+            onUsage: usage => { p.usage.modelTokens = (p.usage.modelTokens ?? 0) + (usage?.total_tokens ?? usage?.totalTokenCount ?? 0); }
           });
         } finally { clearInterval(timer); p.usage.executionMs += Date.now() - start; }
         if (controller.signal.aborted) throw new Error('执行已停止；请核查状态后继续');
@@ -174,12 +230,18 @@ export class Engine {
   }
   async pause(p, cancel = false) {
     p.status = cancel ? 'cancelled' : 'paused'; this.active.get(p.id)?.abort();
+    for (const activity of this.store.activity.values()) if (activity.projectId === p.id) { activity.phase = 'stopping'; activity.controller.abort(); }
     this.message(p, '系统', cancel ? '已请求取消。正在执行的操作会尝试停止，成果和记录保留。' : '已请求暂停。正在执行的操作会尝试停止，请核查实际任务状态。'); await this.save();
   }
   async resume(p) {
     if (this.active.has(p.id)) throw new Error('停止尚未完成，请稍后再继续');
     if (!['paused', 'blocked'].includes(p.status)) throw new Error('当前项目不能直接恢复');
-    if (!p.approvals.some(a => a.kind === 'start' && a.status === 'approved')) throw new Error('初始计划尚未批准');
+    if (p.tasks.some(t => !this.store.state.employees.some(e => e.id === t.employeeId) && !['done', 'cancelled'].includes(t.status))) throw new Error('请先为负责人已删除的任务分配员工');
+    if (!p.approvals.some(a => a.kind === 'start' && a.status === 'approved')) {
+      this.approval(p, 'start', '更新后的项目启动计划待确认', `目标：${p.goal}\n团队：${p.employeeIds.map(id => this.store.state.employees.find(e => e.id === id)?.name).filter(Boolean).join('、')}\n任务与实现方式：\n${p.tasks.map(t => `${t.name}：${t.method}`).join('\n')}\n批准后按更新后的负责人执行；成果版本与提交仍分别审批。`);
+      for (const t of p.tasks) if (t.status === 'blocked') t.status = 'pending';
+      p.status = 'awaiting_start'; await this.save(); return;
+    }
     if (p.tasks.some(t => t.status === 'review')) throw new Error('有阶段方案或 Review 待确认，请先处理审批；要求补充后使用返工重新生成成果');
     for (const t of p.tasks) if (t.status === 'blocked') t.status = 'pending';
     this.approval(p, 'continue', '请确认接续执行', '确认已经核查上次操作、外部会话和成果。本版将使用任务摘要新建调用，不会假装恢复原 Harness 会话。'); p.status = 'awaiting_decision'; await this.save();
@@ -187,7 +249,7 @@ export class Engine {
   async change(p, text) {
     await this.pause(p); this.message(p, '你', text, 'user');
     const e = this.employee(p, '产品经理'), c = this.connection(e);
-    const result = await callProvider(c, this.store.secrets[c.id], `目标：${p.goal}\n用户变更：${text}\n现有任务：${JSON.stringify(p.tasks.map(t => ({ name: t.name, status: t.status, method: t.method })))}\n请分析问题、证据、推荐方案与实现方法、理由、备选方案、可保留成果、返工和影响。只给建议，不执行。`, { cwd: p.directory, timeoutMs: 120000 });
+    const result = await this.invoke(e, c, `目标：${p.goal}\n用户变更：${text}\n现有任务：${JSON.stringify(p.tasks.map(t => ({ name: t.name, status: t.status, method: t.method })))}\n请分析问题、证据、推荐方案与实现方法、理由、备选方案、可保留成果、返工和影响。只给建议，不执行。`, { projectId: p.id, kind: 'change', cwd: p.directory, timeoutMs: 120000 });
     p.usage.calls++; this.approval(p, 'change', '产品经理提交方向调整建议', this.store.redact(result)); p.status = 'awaiting_decision'; await this.save();
   }
   async rework(p, taskId, note) {

@@ -6,7 +6,7 @@ export const id = () => randomUUID();
 export const roles = ['产品经理', '架构师', '执行工程师', 'Reviewer', '交付负责人'];
 export const taskDefaults = { executionMinutes: 60, idleMinutes: 15, retries: 2, reviewRounds: 3 };
 export class Store {
-  constructor(dir) { this.dir = resolve(dir); this.tail = Promise.resolve(); }
+  constructor(dir) { this.dir = resolve(dir); this.tail = Promise.resolve(); this.activity = new Map(); }
   async init() {
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
     this.state = await this.read('state.json', null);
@@ -50,6 +50,8 @@ export class Store {
   publicState() {
     const state = JSON.parse(this.redact(this.state));
     state.connections = state.connections.map(c => ({ ...c, hasKey: Boolean(this.secrets[c.id]) }));
+    state.activity = [...this.activity.values()].map(({ controller, ...activity }) => activity);
+    delete state.deletedEmployees;
     return state;
   }
 }

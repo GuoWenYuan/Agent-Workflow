@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { Store, id } from './store.js';
 import { Engine } from './engine.js';
-import { validateConnection, callProvider } from './providers.js';
+import { validateConnection, callProvider, listModels, apiPresets } from './providers.js';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const port = Number(process.env.WORKFLOW_PORT || 4310);
@@ -29,6 +29,7 @@ const server = http.createServer(async (req, res) => {
     if (path === '/api/session' && req.method === 'GET') return json(res, 200, { token });
     if (path.startsWith('/api/') && !['GET', 'HEAD'].includes(req.method) && req.headers['x-workflow-token'] !== token) return json(res, 403, { error: '请刷新工作台后重试' });
     if (path === '/api/state' && req.method === 'GET') return json(res, 200, store.publicState());
+    if (path === '/api/connections/presets' && req.method === 'GET') return json(res, 200, apiPresets);
     if (path === '/api/events' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' }); clients.add(res);
       res.write(`data: ${JSON.stringify(store.publicState())}\n\n`);
@@ -40,21 +41,43 @@ const server = http.createServer(async (req, res) => {
       if (path === '/api/connections') {
         const c = validateConnection(data); c.id = data.id || id(); c.tested = false; c.createdAt = Date.now();
         if (store.state.connections.some(old => old.id === c.id && old.type === 'demo')) throw new Error('不能覆盖演示接入');
+        if ([...store.activity.values()].some(a => store.state.employees.find(e => e.id === a.employeeId)?.connectionId === c.id)) throw new Error('该接入正在使用，请等待调用完成后修改');
         store.state.connections = store.state.connections.filter(old => old.id !== c.id); store.state.connections.push(c);
-        if (data.apiKey) store.secrets[c.id] = String(data.apiKey);
+        if (data.clearKey === true || c.type !== 'api') delete store.secrets[c.id];
+        else if (data.apiKey) store.secrets[c.id] = String(data.apiKey).trim();
         result = { id: c.id };
+      } else if (path === '/api/connections/models') {
+        const key = data.clearKey ? '' : String(data.apiKey || store.secrets[data.id] || '');
+        try { result = { models: await listModels(data, key, { timeoutMs: 15000 }) }; }
+        catch (error) { throw new Error(key ? error.message.split(key).join('[密钥已隐藏]') : error.message); }
+      } else if (path === '/api/connections/copy') {
+        const old = store.state.connections.find(c => c.id === data.id && c.type !== 'demo');
+        if (!old) throw new Error('请选择可复制的接入');
+        const c = { ...old, id: id(), name: `${old.name} · 副本`, tested: false, createdAt: Date.now() };
+        delete c.testReport; delete c.testedAt;
+        store.state.connections.push(c);
+        if (store.secrets[old.id]) store.secrets[c.id] = store.secrets[old.id];
+        result = { id: c.id };
+      } else if (path === '/api/connections/delete') {
+        if (data.confirmed !== true) throw new Error('删除接入需要确认');
+        if (store.state.employees.some(e => e.connectionId === data.id)) throw new Error('请先为引用此配置的员工更换接入');
+        if (!store.state.connections.some(c => c.id === data.id && c.type !== 'demo')) throw new Error('请选择可删除的接入');
+        store.state.connections = store.state.connections.filter(c => c.id !== data.id); delete store.secrets[data.id];
       } else if (path === '/api/connections/test') {
         const c = store.state.connections.find(c => c.id === data.id); if (!c || c.type === 'demo') throw new Error('请选择接入');
-        c.tested = false;
+        if ([...store.activity.values()].some(a => store.state.employees.find(e => e.id === a.employeeId)?.connectionId === c.id)) throw new Error('该接入正在使用，请等待调用完成后测试');
+        c.tested = false; delete c.testReport; await engine.save();
         const output = await callProvider(c, store.secrets[c.id], '这是用户批准的接入测试。只输出 CONNECTION_OK；不要修改文件，不要执行提交。', { cwd: root, timeoutMs: 30000 });
         c.tested = true; c.testReport = store.redact(output).slice(0, 4000); c.testedAt = Date.now();
       } else if (path === '/api/employees') {
         if (!String(data.name ?? '').trim() || !String(data.role ?? '').trim()) throw new Error('请填写名称和角色');
         if (!store.state.connections.some(c => c.id === data.connectionId)) throw new Error('接入不存在');
         const existing = store.state.employees.find(e => e.id === data.id);
-        if (existing && store.state.projects.some(p => p.tasks.some(t => t.employeeId === existing.id && t.status === 'running'))) throw new Error('员工执行中，先暂停再修改配置');
+        if (existing && (store.activity.has(existing.id) || store.state.projects.some(p => p.tasks.some(t => t.employeeId === existing.id && t.status === 'running')))) throw new Error('员工执行中，先暂停再修改配置');
         const e = { id: existing?.id ?? id(), name: String(data.name), role: String(data.role), connectionId: data.connectionId, instructions: String(data.instructions ?? ''), maxConcurrent: 1, knowledge: existing?.knowledge ?? [] };
         store.state.employees = store.state.employees.filter(old => old.id !== e.id); store.state.employees.push(e); result = { id: e.id };
+      } else if (path === '/api/employees/delete') {
+        await engine.deleteEmployee(data.id, data.confirmed);
       } else if (path === '/api/presets') {
         if (!String(data.name ?? '').trim() || !Array.isArray(data.employeeIds)) throw new Error('预设格式错误');
         store.state.presets.push({ id: id(), name: String(data.name), employeeIds: data.employeeIds });
@@ -79,26 +102,30 @@ const server = http.createServer(async (req, res) => {
         const text = String(data.text ?? '').trim();
         if (!e || !text) throw new Error('请选择员工并填写消息');
         const c = engine.connection(e);
+        if (store.activity.has(e.id)) throw new Error('员工正在工作，请等待本次调用完成');
         if (c.type === 'harness') throw new Error('命令 Harness 请在绑定工作区的项目群聊中使用；员工单聊当前支持 API 与演示接入。');
         const messages = store.state.employeeChats[e.id] ??= [];
         messages.push({ id: id(), actor: '你', text: store.redact(text), type: 'user', at: Date.now() });
         await engine.save();
-        const output = await callProvider(c, store.secrets[c.id], `员工：${e.name}，角色：${e.role}\n规范：${e.instructions}\n最近对话：${JSON.stringify(messages.slice(-12))}\n只进行讨论和提供建议，不操作项目文件或执行提交。`, { cwd: root, timeoutMs: 120000 });
+        const output = await engine.invoke(e, c, `员工：${e.name}，角色：${e.role}\n规范：${e.instructions}\n最近对话：${JSON.stringify(messages.slice(-12))}\n只进行讨论和提供建议，不操作项目文件或执行提交。`, { cwd: root, timeoutMs: 120000 });
         messages.push({ id: id(), actor: e.name, text: store.redact(output), type: 'reply', at: Date.now() });
       } else if (path === '/api/message') {
         const p = engine.project(data.projectId), text = String(data.text ?? '').trim();
         if (!text) throw new Error('消息不能为空'); engine.message(p, '你', text, 'user');
         const mentioned = store.state.employees.find(e => p.employeeIds.includes(e.id) && text.includes('@' + e.name));
         const e = mentioned ?? engine.employee(p, '产品经理'), c = engine.connection(e);
+        if (store.activity.has(e.id)) throw new Error('员工正在工作，请等待本次调用完成');
         engine.message(p, e.name, '已收到。普通聊天只生成回复；新增正式工作和方向变更请通过任务调整／方向调整纳入计划。'); await engine.save();
-        const output = await callProvider(c, store.secrets[c.id], `项目目标：${p.goal}\n角色：${e.role}\n生效决定：${JSON.stringify(p.decisions)}\n任务摘要：${JSON.stringify(p.tasks.map(t => ({ name: t.name, status: t.status })))}\n用户：${text}\n只回复建议和实现方式，不执行文件修改、命令、提交。`, { cwd: root, timeoutMs: 120000 });
+        const output = await engine.invoke(e, c, `项目目标：${p.goal}\n角色：${e.role}\n生效决定：${JSON.stringify(p.decisions)}\n任务摘要：${JSON.stringify(p.tasks.map(t => ({ name: t.name, status: t.status })))}\n用户：${text}\n只回复建议和实现方式，不执行文件修改、命令、提交。`, { projectId: p.id, cwd: p.git?.workspace ?? p.directory, timeoutMs: 120000 });
         engine.message(p, e.name, output, 'reply'); p.usage.calls++;
       } else if (path === '/api/task') {
         const p = engine.project(data.projectId); if (engine.active.has(p.id)) throw new Error('先暂停并等待执行停止，再修改任务');
         const t = p.tasks.find(t => t.id === data.taskId); if (!t) throw new Error('任务不存在');
         if (data.employeeId) {
-          const e = store.state.employees.find(e => e.id === data.employeeId && p.employeeIds.includes(e.id));
-          if (!e || e.role !== t.role) throw new Error('负责人需为本项目同角色员工'); t.employeeId = e.id;
+          const e = store.state.employees.find(e => e.id === data.employeeId);
+          if (!e || e.role !== t.role) throw new Error('负责人需为同角色员工');
+          if (!p.employeeIds.includes(e.id)) p.employeeIds.push(e.id);
+          t.employeeId = e.id; t.employeeName = e.name; t.stage = '';
         }
         if (data.method) t.method = String(data.method);
         if (data.reset) t.status = 'pending';
@@ -130,6 +157,7 @@ const server = http.createServer(async (req, res) => {
 });
 server.listen(port, '127.0.0.1', () => console.log(`Agent-Workflow: http://127.0.0.1:${port}\nData directory: ${store.dir}\nClosing browser keeps server running. Stop server with Ctrl+C.`));
 async function shutdown() {
+  for (const activity of store.activity.values()) activity.controller.abort();
   for (const p of store.state.projects) if (engine.active.has(p.id)) await engine.pause(p);
   await store.save(); for (const res of clients) res.end(); server.close(); setTimeout(() => process.exit(0), 1200).unref();
 }
