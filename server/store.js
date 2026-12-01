@@ -17,7 +17,14 @@ export class Store {
       this.state.presets.push({ id: id(), name: '我的开发团队', employeeIds: this.state.employees.map(e => e.id) });
     }
     this.state.employeeChats ??= {};
+    this.state.modelUsage ??= [];
+    for (const c of this.state.connections) if (c.type === 'api') c.capabilities = ['文本生成', '本地读取／目录浏览（工作台工具）', '本地写入／精确编辑（任务授权）', 'Bash 命令／测试（本机权限，任务授权）'];
+    for (const record of this.state.modelUsage) if (record.status === 'running') {
+      record.status = 'interrupted'; record.finishedAt = Date.now();
+    }
     for (const p of this.state.projects) {
+      for (const t of p.tasks) for (const o of t.fileOperations ?? []) for (const run of o.shellRuns ?? []) if (run.status === 'running') { run.status = 'interrupted'; run.finishedAt = Date.now(); }
+      for (const t of p.tasks) if (t.direct && t.status === 'running') { t.status = 'blocked'; t.stage = '程序中断，请核对改动后返工或撤销'; }
       if (p.status === 'running' || p.status === 'planning') {
         p.status = 'paused';
         p.messages.push({ id: id(), actor: '系统', type: 'event', text: '程序已恢复。上次执行状态需要核对；不会自动重跑或重复提交。', at: Date.now() });

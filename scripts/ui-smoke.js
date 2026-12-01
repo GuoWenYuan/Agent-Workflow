@@ -96,6 +96,10 @@ try {
   await page.locator('#apiPreset').selectOption('anthropic');
   assert.equal(await page.locator('[name=protocol]').inputValue(),'anthropic');
   assert.equal(await page.locator('[name=baseUrl]').inputValue(),'https://api.anthropic.com/v1');
+  await page.locator('#apiPreset').selectOption('kimi');
+  assert.equal(await page.locator('[name=protocol]').inputValue(),'openai');
+  assert.equal(await page.locator('[name=baseUrl]').inputValue(),'https://api.moonshot.cn/v1');
+  assert.equal(await page.locator('[name=model]').inputValue(),'kimi-k2.5');
   await page.locator('#apiPreset').selectOption('custom');
   await page.locator('[name=name]').fill('本机模型测试');
   await page.locator('[name=baseUrl]').fill(`http://127.0.0.1:${modelServer.address().port}/v1`);

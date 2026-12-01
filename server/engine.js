@@ -1,9 +1,12 @@
 import { id } from './store.js';
 import { callProvider } from './providers.js';
+import { normalizeUsage, summarizeUsage } from './usage.js';
 import { prepareWorkspace, snapshot, submitApproved } from './git.js';
+import { createLocalTools } from './local-tools.js';
+import { join } from 'node:path';
 
 export class Engine {
-  constructor(store, broadcast = () => {}) { this.store = store; this.broadcast = broadcast; this.active = new Map(); }
+  constructor(store, broadcast = () => {}) { this.store = store; this.broadcast = broadcast; this.active = new Map(); this.directActive = new Set(); }
   project(pid) { const p = this.store.state.projects.find(p => p.id === pid); if (!p) throw new Error('项目不存在'); return p; }
   async save() { await this.store.save(); this.broadcast(this.store.publicState()); }
   message(p, actor, text, type = 'event', taskId) {
@@ -18,16 +21,66 @@ export class Engine {
     const c = this.store.state.connections.find(c => c.id === e?.connectionId);
     if (!c || !c.tested) throw new Error(`${e?.name ?? '员工'} 的接入未测试通过`); return c;
   }
+  async invokeProvider(connection, prompt, options = {}) {
+    if (connection.type === 'api' && options.tools && !options.payload) {
+      return callProvider(connection, this.store.secrets[connection.id], prompt, { ...options, request: (payload, suffix) => this.invokeProvider(connection, prompt, { ...options, tools: undefined, payload, suffix }) });
+    }
+    if (options.payload && options.projectId) {
+      const p = this.project(options.projectId);
+      if (p.limits.calls !== null && p.usage.calls >= p.limits.calls) throw new Error('调用预算已达到上限，当前成果已保存');
+      p.usage.calls++;
+    }
+    if (connection.type !== 'api') return callProvider(connection, this.store.secrets[connection.id], prompt, options);
+    const record = { id: id(), connectionId: connection.id, connectionName: this.store.redact(connection.name ?? ''), model: this.store.redact(connection.model ?? ''), protocol: connection.protocol ?? 'openai', employeeId: options.employeeId ?? null, projectId: options.projectId ?? null, taskId: options.taskId ?? null, kind: options.kind ?? 'chat', startedAt: Date.now(), finishedAt: null, durationMs: null, status: 'running', ...normalizeUsage(connection.protocol) };
+    this.store.state.modelUsage ??= [];
+    this.store.state.modelUsage.push(record);
+    const raw = {};
+    await this.save();
+    try {
+      const output = await callProvider(connection, this.store.secrets[connection.id], prompt, { ...options, onUsage: usage => {
+        if (usage && typeof usage === 'object') {
+          for (const [field, value] of Object.entries(usage)) {
+            if (value && typeof value === 'object' && !Array.isArray(value)) raw[field] = { ...raw[field], ...value };
+            else if (value !== null && value !== undefined) raw[field] = value;
+          }
+          Object.assign(record, normalizeUsage(record.protocol, raw));
+        }
+        options.onUsage?.(usage);
+      } });
+      record.status = options.signal?.aborted ? 'cancelled' : 'succeeded';
+      return output;
+    } catch (error) {
+      record.status = options.signal?.aborted ? 'cancelled' : 'failed';
+      throw error;
+    } finally {
+      record.finishedAt = Date.now(); record.durationMs = record.finishedAt - record.startedAt;
+      const p = this.store.state.projects.find(p => p.id === record.projectId);
+      if (p) {
+        const summary = summarizeUsage(this.store.state.modelUsage.filter(r => r.projectId === p.id));
+        p.usage.modelTokens = summary.totalTokens; p.usage.modelUsage = summary;
+      }
+      await this.save();
+    }
+  }
   async invoke(e, connection, prompt, options = {}) {
     if (!this.store.state.employees.some(employee => employee.id === e.id)) throw new Error('员工已删除，请重新分配负责人');
     if (this.store.activity.has(e.id)) throw new Error(`${e.name} 正在工作，请等待本次调用完成`);
     const controller = new AbortController();
-    const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    const signal = AbortSignal.any([options.signal ?? controller.signal, controller.signal, AbortSignal.timeout(options.timeoutMs ?? 120000)]);
     const activity = { employeeId: e.id, projectId: options.projectId ?? null, taskId: options.taskId ?? null, kind: options.kind ?? 'chat', provider: connection.type, phase: 'waiting', startedAt: Date.now(), lastOutputAt: null, outputChars: 0, controller };
     this.store.activity.set(e.id, activity); let lastBroadcast = 0;
     this.broadcast(this.store.publicState());
     try {
-      const output = await callProvider(connection, this.store.secrets[connection.id], prompt, { ...options, signal, onProgress: chunk => {
+      if (connection.type === 'api' && options.localFiles) {
+        const p = this.project(options.projectId), t = p.tasks.find(t => t.id === options.taskId);
+        const operation = { id: id(), cwd: options.cwd, changes: [], shellRuns: [], at: Date.now() };
+        t.fileOperations ??= []; t.fileOperations.push(operation);
+        options.tools = await this.fileTools(operation, signal, options.writable, options.commands, chunk => {
+          activity.phase = 'receiving'; activity.lastOutputAt = Date.now(); activity.outputChars += chunk.length;
+          options.onProgress?.(chunk); this.broadcast(this.store.publicState());
+        });
+      }
+      const output = await this.invokeProvider(connection, prompt, { ...options, employeeId: e.id, signal, onProgress: chunk => {
         activity.phase = 'receiving'; activity.lastOutputAt = Date.now(); activity.outputChars += chunk.length;
         options.onProgress?.(chunk);
         if (Date.now() - lastBroadcast > 200) { lastBroadcast = Date.now(); this.broadcast(this.store.publicState()); }
@@ -46,6 +99,65 @@ export class Engine {
       if (this.store.activity.get(e.id) === activity) this.store.activity.delete(e.id);
       this.broadcast(this.store.publicState());
     }
+  }
+  fileTools(operation, signal, writable = true, commands = false, onProgress) {
+    return createLocalTools({ cwd: operation.cwd, writable, commands, signal, changes: operation.changes, shellRuns: operation.shellRuns ??= [], onProgress, backupDir: join(this.store.dir, 'file-backups', operation.id), secrets: Object.values(this.store.secrets), onChange: () => this.save() });
+  }
+  async directWork(p, e, text, task) {
+    if (this.directActive.has(p.id)) throw new Error('项目仍有直接工作正在执行');
+    this.directActive.add(p.id);
+    try { return await this.performDirectWork(p, e, text, task); }
+    finally { this.directActive.delete(p.id); }
+  }
+  async performDirectWork(p, e, text, task) {
+    if (this.active.has(p.id) || [...this.store.activity.values()].some(a => a.projectId === p.id)) throw new Error('项目仍有调用正在执行，请先等待完成或暂停');
+    if (['cancelled', 'completed'].includes(p.status)) throw new Error('项目已经结束，请创建新项目安排工作');
+    const connection = this.connection(e);
+    const cwd = p.git?.workspace ?? p.directory;
+    // Resolve before creating a task so invalid directories do not leave running records.
+    if (connection.type === 'api') await createLocalTools({ cwd });
+    const t = task ?? { id: id(), name: '直接指派：' + text.replace(/@[\S]+\s*/, '').slice(0, 60), role: e.role, employeeId: e.id, goal: text, direct: true, method: '按用户直接指令读取、写入、精确编辑和运行 Bash 测试／本地命令；文件工具修改保留撤销记录，命令副作用需核对。', dependencies: [], history: [], versions: [], rounds: 0, stage: '', report: '' };
+    if (!task) p.tasks.push(t);
+    t.status = 'running'; t.goal = text; t.stage = '用户直接指派';
+    this.updateReport(p, t, `任务理解：${text}\n实现方式：${t.method}\n工作目录：${cwd}`);
+    this.message(p, e.name, `${t.name} 开始。\n${t.method}\n工作目录：${cwd}`, 'task', t.id); await this.save();
+    try {
+      if (connection.type !== 'api') p.usage.calls++;
+      const output = await this.invoke(e, connection, `项目：${p.name}\n角色：${e.role}，${e.name}\n员工规范：${e.instructions}\n生效决定：${JSON.stringify(p.decisions)}\n项目知识：${JSON.stringify(p.knowledge)}\n用户直接指令：${text}\n此前成果：${t.versions.at(-1)?.text ?? ''}\n用户授权本次本地文件工作，直接执行；先简述实现方向，完成后报告实际修改和验证。不得提交、集成、推送或部署。`, { projectId: p.id, taskId: t.id, kind: 'task', cwd, timeoutMs: p.taskLimits.executionMinutes * 60000, localFiles: true, writable: true, commands: true, onProgress: chunk => { t.liveOutput = ((t.liveOutput ?? '') + this.store.redact(chunk)).slice(-16000); } });
+      const version = { id: id(), text: this.store.redact(output), at: Date.now(), provider: connection.type };
+      t.versions.push(version); t.versionId = version.id; t.status = 'done'; t.stage = t.fileOperations?.some(o=>o.shellRuns?.length) ? '直接工作完成，命令副作用需核对；可返工' : '直接工作完成，可返工或撤销'; this.updateReport(p, t, version.text);
+      p.artifacts.push({ id: id(), taskId: t.id, name: t.name, versionId: version.id, text: version.text, at: Date.now() });
+      this.message(p, e.name, output, 'reply', t.id);
+    } catch (error) { t.status = 'blocked'; t.stage = '直接工作已停止，核对已保存改动后返工或撤销'; this.updateReport(p, t, this.store.redact(error.message)); throw error; }
+    finally {
+      if (connection.type === 'harness' || t.fileOperations?.some(o => !o.undone && (o.changes.length || o.shellRuns?.length))) this.invalidateFileReview(p);
+      await this.save();
+    }
+    return t;
+  }
+  invalidateFileReview(p) {
+    delete p.reviewedHash;
+    for (const a of p.approvals) if (['review', 'submit', 'acceptance'].includes(a.kind) && ['pending', 'deferred'].includes(a.status)) a.status = 'superseded';
+    for (const t of p.tasks) if (!t.direct && ['Reviewer', '交付负责人'].includes(t.role) && ['done', 'review'].includes(t.status)) t.status = 'pending';
+  }
+  async undoDirect(p, taskId) {
+    if (this.directActive.has(p.id) || this.active.has(p.id) || [...this.store.activity.values()].some(a => a.projectId === p.id)) throw new Error('先停止项目调用，再撤销文件修改');
+    this.directActive.add(p.id);
+    try { return await this.performUndoDirect(p, taskId); }
+    finally { this.directActive.delete(p.id); }
+  }
+  async performUndoDirect(p, taskId) {
+    const t = p.tasks.find(t => t.id === taskId);
+    if (!t?.direct) throw new Error('仅直接工作支持文件撤销');
+    if (t.fileOperations?.some(o => !o.undone && o.shellRuns?.length)) throw new Error('本次任务执行过 Bash 命令，命令副作用没有逐文件撤销记录。请通过员工返工核对并撤销；不会自动重置目录或 Git 历史。');
+    if (!t.fileOperations?.length && t.versions.some(v => v.provider === 'harness')) throw new Error('命令 Harness 未提供逐文件撤销记录，请通过员工返工核对并撤销；不会自动重置仓库');
+    let count = 0;
+    for (const operation of [...(t.fileOperations ?? [])].reverse()) {
+      if (operation.undone) continue;
+      count += await (await this.fileTools(operation)).undo(); operation.undone = true; await this.save();
+    }
+    t.status = 'cancelled'; t.stage = '用户已撤销'; this.invalidateFileReview(p);
+    this.message(p, '系统', `已撤销 ${t.name} 的 ${count} 项文件修改，聊天和成果历史保留。`, 'event', t.id); await this.save();
   }
   async deleteEmployee(employeeId, confirmed) {
     if (confirmed !== true) throw new Error('删除员工需要确认');
@@ -101,6 +213,7 @@ export class Engine {
   }
   async decide(pid, aid, action, note = '') {
     const p = this.project(pid), a = p.approvals.find(a => a.id === aid);
+    if (this.directActive.has(pid)) throw new Error('直接工作仍在进行，请等待完成后处理审批');
     if (!a || !['pending', 'deferred'].includes(a.status)) throw new Error('该审批当前不能操作');
     if (!['approve', 'reject', 'supplement', 'defer'].includes(action)) throw new Error('未知审批动作');
     if (action === 'approve' && ['start', 'change', 'continue', 'review', 'stage'].includes(a.kind)) {
@@ -156,12 +269,12 @@ export class Engine {
     t.report = this.store.redact(report); t.updatedAt = Date.now();
   }
   async run(pid) {
-    if (this.active.has(pid)) throw new Error('项目已在执行');
+    if (this.active.has(pid) || this.directActive.has(pid)) throw new Error('项目已在执行');
     const p = this.project(pid), controller = new AbortController();
     this.active.set(pid, controller);
     try {
       while (p.status === 'running' && !controller.signal.aborted) {
-        const t = p.tasks.find(t => t.status === 'pending' && t.dependencies.every(dep => p.tasks.find(x => x.id === dep)?.status === 'done'));
+        const t = p.tasks.find(t => !t.direct && t.status === 'pending' && t.dependencies.every(dep => p.tasks.find(x => x.id === dep)?.status === 'done'));
         if (!t) {
           if (p.tasks.every(t => t.status === 'done')) {
             p.status = p.mode === 'code' ? 'awaiting_submission' : 'awaiting_acceptance';
@@ -186,16 +299,17 @@ export class Engine {
           this.save().catch(() => {});
         }, Math.max(5, this.store.state.settings.reportSeconds) * 1000);
         let output;
+        const reviewStart = t.role === 'Reviewer' && p.git ? (await snapshot(p)).hash : null;
         try {
           const upstream = p.tasks.filter(x => t.dependencies.includes(x.id)).map(x => `${x.name}\n${x.report}`).join('\n');
-          const prompt = `项目：${p.name}\n目标：${p.goal}\n角色：${e.role}，${e.name}\n规范：${e.instructions}\n任务：${t.name}\n实现方式：${t.method}\n生效决定：${p.decisions.map(d => d.text).join('\n')}\n项目知识：${p.knowledge.map(k => k.text).join('\n')}\n员工经验：${e.knowledge.map(k => k.text).join('\n')}\n上游交接：${upstream}\n重要：不得 commit、merge、push、部署或修改主目录；代码模式只能在给定工作区修改文件。重要方案变更输出 REQUEST_DECISION，并说明建议与影响；不要继续扩大范围。Reviewer 最后一行输出 REVIEW_PASS 或 REVIEW_CHANGES 或 REVIEW_BLOCKED，附可核实证据。报告包含方法、依据、进度、验证、问题、下一步。API 没有工具时只提供文本，不得声称写入文件或运行测试。`;
-          p.usage.calls++;
+          const prompt = `项目：${p.name}\n目标：${p.goal}\n角色：${e.role}，${e.name}\n规范：${e.instructions}\n任务：${t.name}\n实现方式：${t.method}\n生效决定：${p.decisions.map(d => d.text).join('\n')}\n项目知识：${p.knowledge.map(k => k.text).join('\n')}\n员工经验：${e.knowledge.map(k => k.text).join('\n')}\n上游交接：${upstream}\n重要：不得 commit、merge、push、部署或修改主目录；代码模式只能在给定工作区修改文件。重要方案变更输出 REQUEST_DECISION，并说明建议与影响；不要继续扩大范围。Reviewer 最后一行输出 REVIEW_PASS 或 REVIEW_CHANGES 或 REVIEW_BLOCKED，附可核实证据。报告包含方法、依据、进度、验证、问题、下一步。API 提供 read／bash／edit／write 和辅助目录浏览。执行工程师可读写并执行 Bash，Reviewer 与交付负责人可运行验证命令但不得修改源码；产品经理和架构师仅读取。必须实际执行测试后根据退出码与输出汇报。`;
+          if (connection.type !== 'api') p.usage.calls++;
           output = await this.invoke(e, connection, prompt, {
             projectId: p.id, taskId: t.id, kind: 'task',
             cwd: p.git?.workspace ?? p.directory, signal: controller.signal,
+            localFiles: connection.type === 'api', writable: t.role === '执行工程师', commands: ['执行工程师', 'Reviewer', '交付负责人'].includes(t.role),
             timeoutMs: p.taskLimits.executionMinutes * 60000,
             onProgress: chunk => { lastProgress = Date.now(); raw = (raw + this.store.redact(chunk)).slice(-16000); t.liveOutput = raw; },
-            onUsage: usage => { p.usage.modelTokens = (p.usage.modelTokens ?? 0) + (usage?.total_tokens ?? usage?.totalTokenCount ?? 0); }
           });
         } finally { clearInterval(timer); p.usage.executionMs += Date.now() - start; }
         if (controller.signal.aborted) throw new Error('执行已停止；请核查状态后继续');
@@ -214,6 +328,11 @@ export class Engine {
           await this.save(); break;
         }
         if (t.role === 'Reviewer') {
+          if (p.git) {
+            const reviewEnd = (await snapshot(p)).hash;
+            if (reviewStart !== reviewEnd) throw new Error('Review 期间成果发生变化，需要重新 Review');
+            p.reviewedHash = reviewEnd;
+          }
           t.status = 'review'; p.status = 'awaiting_review';
           this.approval(p, 'review', '请核查独立 Review 结论', `${connection.type === 'demo' ? '这是演示结果，不代表代码已检查。\n' : ''}${version.text}\n用户核查后可批准继续；存在问题时使用返工。`, { taskId: t.id, versionId: t.versionId });
           // MVP requires human validation of reviewer output, never trusts a model token as proof.
@@ -254,6 +373,13 @@ export class Engine {
   }
   async rework(p, taskId, note) {
     if (!note.trim()) throw new Error('请写明返工要求');
+    const direct = p.tasks.find(t => t.id === taskId && t.direct);
+    if (direct) {
+      const e = this.store.state.employees.find(e => e.id === direct.employeeId);
+      if (!e) throw new Error('员工已删除，请重新分配');
+      direct.rounds++;
+      return this.directWork(p, e, direct.goal + '\n返工要求：' + note, direct);
+    }
     await this.pause(p);
     const t = p.tasks.find(t => t.id === taskId); if (!t) throw new Error('任务不存在');
     t.rounds++; t.method += '\n返工要求：' + note;
@@ -265,8 +391,9 @@ export class Engine {
     p.status = 'paused'; this.message(p, '产品经理', `返工：${t.name}\n${note}\n下游任务重新检查，旧审批失效。${t.rounds >= p.taskLimits.reviewRounds ? '已达到返工上限，继续前需审批。' : ''}`); await this.save();
   }
   async prepareSubmission(p) {
-    if (this.active.has(p.id) || !p.tasks.every(t => t.status === 'done') || p.mode !== 'code') throw new Error('需完成全部任务与 Review，且为代码模式');
+    if (this.active.has(p.id) || this.directActive.has(p.id) || !p.tasks.every(t => t.status === 'done' || t.direct && t.status === 'cancelled') || p.mode !== 'code') throw new Error('需完成全部任务与 Review，且为代码模式');
     const snap = await snapshot(p);
+    if (p.reviewedHash && p.reviewedHash !== snap.hash) throw new Error('文件已偏离独立 Review 版本，请重新 Review');
     if (!snap.status.trim()) throw new Error('工作区没有代码改动，不能准备代码提交。请查看文本成果或使用方案模式。');
     for (const a of p.approvals) if (a.kind === 'submit' && a.status === 'pending') a.status = 'superseded';
     this.approval(p, 'submit', '批准固定版本的本地提交与集成', `动作：在隔离分支 Git commit，并 fast-forward 集成到 ${p.git.branch}；不推送、不部署。\n版本哈希：${snap.hash}\n文件：\n${snap.status}\n未追踪文件：${snap.files.map(f => f.name).join(', ')}\n差异详情在审批卡片展开查看。`, { snapshot: snap });

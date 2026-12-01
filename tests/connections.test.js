@@ -23,6 +23,22 @@ async function fixture(t) {
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(fn) { for (let i = 0; i < 100; i++) { if (fn()) return; await delay(20); } throw new Error('Timed out'); }
 
+test('HTTP API addresses allow loopback and private IPv4 ranges but reject public hosts', () => {
+  const connection = baseUrl => validateConnection({ name: 'private API', type: 'api', baseUrl, model: 'm', protocol: 'responses' });
+  for (const host of ['localhost', '127.0.0.1', '[::1]', '10.0.0.0', '10.255.255.255', '172.16.0.0', '172.31.255.255', '192.168.0.0', '192.168.255.255']) {
+    assert.equal(connection(`http://${host}:9500/v1`).baseUrl, `http://${host}:9500/v1`);
+  }
+  assert.equal(connection('http://10.1.10.42:9500').baseUrl, 'http://10.1.10.42:9500');
+  for (const host of ['example.com', '10.example.com', '10.1.10.42.example.com', '9.255.255.255', '11.0.0.0', '172.15.255.255', '172.32.0.0', '192.167.255.255', '192.169.0.0', '169.254.1.1', '0.0.0.0', '[2001:db8::1]']) {
+    assert.throws(() => connection(`http://${host}:9500/v1`), /HTTPS/);
+    assert.equal(connection(`https://${host}:9500/v1`).type, 'api');
+  }
+  for (const baseUrl of ['ftp://10.1.10.42', 'http://user:pass@10.1.10.42', 'http://10.1.10.42?token=placeholder', 'http://10.1.10.42#fragment']) {
+    assert.throws(() => connection(baseUrl), /HTTP\(S\)/);
+  }
+  assert.throws(() => connection('http://10.1.10.42:9500/v1/responses'), /基础地址/);
+});
+
 test('API protocols send correct routes and consume fragmented streams', async t => {
   for (const protocol of ['openai', 'responses', 'anthropic', 'gemini']) await t.test(protocol, async t => {
     const baseUrl = await mock(t, async (req, res) => {

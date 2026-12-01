@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { Store, id } from './store.js';
 import { Engine } from './engine.js';
-import { validateConnection, callProvider, listModels, apiPresets } from './providers.js';
+import { validateConnection, listModels, apiPresets } from './providers.js';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const port = Number(process.env.WORKFLOW_PORT || 4310);
@@ -67,7 +67,7 @@ const server = http.createServer(async (req, res) => {
         const c = store.state.connections.find(c => c.id === data.id); if (!c || c.type === 'demo') throw new Error('请选择接入');
         if ([...store.activity.values()].some(a => store.state.employees.find(e => e.id === a.employeeId)?.connectionId === c.id)) throw new Error('该接入正在使用，请等待调用完成后测试');
         c.tested = false; delete c.testReport; await engine.save();
-        const output = await callProvider(c, store.secrets[c.id], '这是用户批准的接入测试。只输出 CONNECTION_OK；不要修改文件，不要执行提交。', { cwd: root, timeoutMs: 30000 });
+        const output = await engine.invokeProvider(c, '这是用户批准的接入测试。只输出 CONNECTION_OK；不要修改文件，不要执行提交。', { kind: 'test', cwd: root, timeoutMs: 30000 });
         c.tested = true; c.testReport = store.redact(output).slice(0, 4000); c.testedAt = Date.now();
       } else if (path === '/api/employees') {
         if (!String(data.name ?? '').trim() || !String(data.role ?? '').trim()) throw new Error('请填写名称和角色');
@@ -90,6 +90,7 @@ const server = http.createServer(async (req, res) => {
         else if (data.action === 'resume') await engine.resume(p);
         else if (data.action === 'submit') await engine.prepareSubmission(p);
         else if (data.action === 'rework') await engine.rework(p, data.taskId, data.note || '');
+        else if (data.action === 'undo') await engine.undoDirect(p, data.taskId);
         else if (data.action === 'change') await engine.change(p, String(data.note ?? ''));
         else if (data.action === 'saveTemplate') {
           store.state.presets.push({ id: id(), name: `${p.name} · 团队与流程`, employeeIds: p.employeeIds, workflow: p.tasks.map(t => ({ name: t.name, role: t.role, method: t.method })) });
@@ -112,12 +113,19 @@ const server = http.createServer(async (req, res) => {
       } else if (path === '/api/message') {
         const p = engine.project(data.projectId), text = String(data.text ?? '').trim();
         if (!text) throw new Error('消息不能为空'); engine.message(p, '你', text, 'user');
-        const mentioned = store.state.employees.find(e => p.employeeIds.includes(e.id) && text.includes('@' + e.name));
+        const mentioned = store.state.employees.filter(e => p.employeeIds.includes(e.id)).sort((a, b) => b.name.length - a.name.length).find(e => {
+          const start = text.indexOf('@' + e.name);
+          return start >= 0 && (!text[start + e.name.length + 1] || /[\s，。,:：!?！？]/.test(text[start + e.name.length + 1]));
+        });
         const e = mentioned ?? engine.employee(p, '产品经理'), c = engine.connection(e);
         if (store.activity.has(e.id)) throw new Error('员工正在工作，请等待本次调用完成');
+        if (mentioned && e.role !== '产品经理') {
+          await engine.directWork(p, e, text);
+        } else {
         engine.message(p, e.name, '已收到。普通聊天只生成回复；新增正式工作和方向变更请通过任务调整／方向调整纳入计划。'); await engine.save();
         const output = await engine.invoke(e, c, `项目目标：${p.goal}\n角色：${e.role}\n生效决定：${JSON.stringify(p.decisions)}\n任务摘要：${JSON.stringify(p.tasks.map(t => ({ name: t.name, status: t.status })))}\n用户：${text}\n只回复建议和实现方式，不执行文件修改、命令、提交。`, { projectId: p.id, cwd: p.git?.workspace ?? p.directory, timeoutMs: 120000 });
         engine.message(p, e.name, output, 'reply'); p.usage.calls++;
+        }
       } else if (path === '/api/task') {
         const p = engine.project(data.projectId); if (engine.active.has(p.id)) throw new Error('先暂停并等待执行停止，再修改任务');
         const t = p.tasks.find(t => t.id === data.taskId); if (!t) throw new Error('任务不存在');
@@ -150,6 +158,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method !== 'GET') return json(res, 404, { error: '接口不存在' });
     const files = { '/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css' };
+    if (path === '/usage.js') {
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+      return res.end(await readFile(join(root, 'server', 'usage.js')));
+    }
     if (!files[path]) return json(res, 404, { error: '页面不存在' });
     const file = join(root, 'public', files[path]); await stat(file);
     res.writeHead(200, { 'Content-Type': { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' }[extname(file)], 'Cache-Control': 'no-cache' }); res.end(await readFile(file));
