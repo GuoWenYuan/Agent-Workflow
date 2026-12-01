@@ -74,6 +74,17 @@ const server = http.createServer(async (req, res) => {
           if (!String(data.note ?? '').trim() || !store.state.employees.some(e => e.id === data.employeeId)) throw new Error('请选择员工并填写经过核实的候选经验');
           engine.approval(p, 'memory', '长期经验待审批', String(data.note), { employeeId: data.employeeId });
         } else throw new Error('未知项目操作');
+      } else if (path === '/api/employee/message') {
+        const e = store.state.employees.find(e => e.id === data.employeeId);
+        const text = String(data.text ?? '').trim();
+        if (!e || !text) throw new Error('请选择员工并填写消息');
+        const c = engine.connection(e);
+        if (c.type === 'harness') throw new Error('命令 Harness 请在绑定工作区的项目群聊中使用；员工单聊当前支持 API 与演示接入。');
+        const messages = store.state.employeeChats[e.id] ??= [];
+        messages.push({ id: id(), actor: '你', text: store.redact(text), type: 'user', at: Date.now() });
+        await engine.save();
+        const output = await callProvider(c, store.secrets[c.id], `员工：${e.name}，角色：${e.role}\n规范：${e.instructions}\n最近对话：${JSON.stringify(messages.slice(-12))}\n只进行讨论和提供建议，不操作项目文件或执行提交。`, { cwd: root, timeoutMs: 120000 });
+        messages.push({ id: id(), actor: e.name, text: store.redact(output), type: 'reply', at: Date.now() });
       } else if (path === '/api/message') {
         const p = engine.project(data.projectId), text = String(data.text ?? '').trim();
         if (!text) throw new Error('消息不能为空'); engine.message(p, '你', text, 'user');

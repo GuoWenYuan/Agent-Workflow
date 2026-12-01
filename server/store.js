@@ -16,6 +16,7 @@ export class Store {
       this.state = { schemaVersion: 1, connections: [demo], employees: roles.map((role, i) => ({ id: id(), name: ['林策', '顾衡', '陈砚', '周审', '许交'][i], role, connectionId: 'demo', instructions: '', maxConcurrent: 1, knowledge: [] })), projects: [], presets: [], settings: { ...taskDefaults, reportSeconds: 30 } };
       this.state.presets.push({ id: id(), name: '我的开发团队', employeeIds: this.state.employees.map(e => e.id) });
     }
+    this.state.employeeChats ??= {};
     for (const p of this.state.projects) {
       if (p.status === 'running' || p.status === 'planning') {
         p.status = 'paused';

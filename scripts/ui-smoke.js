@@ -19,6 +19,7 @@ try {
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   await page.goto('http://127.0.0.1:4311');
   await page.getByRole('heading',{name:'项目工作台'}).waitFor();
+  assert.equal(await page.locator('.conversation[data-action=staff]').count(),5);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth > window.innerWidth),false);
   await page.getByRole('button',{name:'＋ 创建项目',exact:true}).click();
   await page.locator('[name=name]').fill('背包模块 · 界面验收');
@@ -36,6 +37,8 @@ try {
   }
   await page.getByRole('heading',{name:/背包模块 · 界面验收/}).waitFor();
   await page.locator('.tabs [data-action=panel][data-panel=tasks]').click();
+  assert.equal(await page.locator('.group-info .compact-member').count(),6);
+  assert.equal(await page.locator('.approval-shortcuts').count(),1);
   assert.equal(await page.locator('.card.task').count(),5);
   await mkdir('.product-review/screenshots',{recursive:true});
   await page.screenshot({path:'.product-review/screenshots/workspace.png',fullPage:true});
@@ -52,7 +55,7 @@ try {
   await page.getByRole('textbox',{name:'搜索会话',exact:true}).fill('不存在的项目');
   assert.equal(await page.locator('.conversation').count(),0);
   await page.getByRole('textbox',{name:'搜索会话',exact:true}).fill('背包');
-  assert.equal(await page.locator('.conversation').count(),1);
+  assert.equal(await page.locator('.conversation[data-action=project]').count(),1);
   await page.getByRole('textbox',{name:'搜索会话',exact:true}).fill('');
   await page.getByRole('textbox',{name:'消息输入框',exact:true}).fill('验证实现方向');
   await page.getByRole('textbox',{name:'消息输入框',exact:true}).press('Shift+Enter');
@@ -61,6 +64,15 @@ try {
   await page.waitForTimeout(600);
   assert.equal(await page.getByRole('textbox',{name:'消息输入框',exact:true}).inputValue(),'');
   assert(await page.locator('.message.own .bubble').count()>0);
+  await page.locator('.conversation[data-action=staff]').first().click();
+  await page.getByRole('textbox',{name:'消息输入框',exact:true}).fill('请给一个实现建议');
+  await page.getByRole('textbox',{name:'消息输入框',exact:true}).press('Enter');
+  await page.waitForTimeout(600);
+  assert.equal(await page.locator('.staff-chat .message').count(),2);
+  const chatState=await(await fetch('http://127.0.0.1:4311/api/state')).json();
+  assert.equal(Object.values(chatState.employeeChats).flat().length,2);
+  await page.locator('.conversation[data-action=project]').first().click();
+  await page.screenshot({path:'.product-review/screenshots/reference-layout.png',fullPage:true});
   await page.locator('[data-action=navigate][data-view=connections]').click();
   await page.getByRole('heading',{name:'接入中心',exact:true}).waitFor();
   await page.locator('[data-action=initPackage]').click();
