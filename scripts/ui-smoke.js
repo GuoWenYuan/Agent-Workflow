@@ -15,7 +15,7 @@ const child = spawn(process.execPath, ['server/index.js'], { cwd: resolve('.'), 
 let browser;
 const modelServer = http.createServer(async (req,res)=>{
   res.setHeader('Content-Type','application/json');
-  if(req.url==='/v1/models')return res.end(JSON.stringify({data:[{id:'local-model'}]}));
+  if(req.url==='/v1/models')return res.end(JSON.stringify({data:[{id:'local-model'},...Array.from({length:64},(_,i)=>({id:'test-model-'+i}))]}));
   let raw='';for await(const chunk of req)raw+=chunk;
   if(JSON.parse(raw).stream){res.setHeader('Content-Type','text/event-stream');res.write('data: {"choices":[{"delta":{"content":"本机测试输出"}}]}\n\n');await new Promise(r=>setTimeout(r,1200));res.end('data: [DONE]\n\n');}
   else res.end(JSON.stringify({choices:[{message:{content:'本机测试输出'}}]}));
@@ -99,8 +99,13 @@ try {
   await page.locator('#apiPreset').selectOption('custom');
   await page.locator('[name=name]').fill('本机模型测试');
   await page.locator('[name=baseUrl]').fill(`http://127.0.0.1:${modelServer.address().port}/v1`);
+  await page.locator('[name=model]').fill('does-not-match-any-model');
   await page.locator('[data-action=fetchModels]').click();
-  await page.getByText('1 个模型；在模型框中选择或填写').waitFor();
+  await page.getByText('65 个模型；在下方完整列表选择，也可手动填写').waitFor();
+  assert.equal(await page.locator('#modelChoices option').count(),66);
+  await page.locator('#modelChoices').selectOption('test-model-63');
+  assert.equal(await page.locator('[name=model]').inputValue(),'test-model-63');
+  await page.locator('#modelChoices').selectOption('local-model');
   assert(await page.locator('dialog').isVisible());
   await page.locator('[name=model]').fill('local-model');
   await page.locator('dialog button[type=submit]').click();
