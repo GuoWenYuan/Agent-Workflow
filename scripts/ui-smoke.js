@@ -25,7 +25,7 @@ try {
   await page.locator('[name=directory]').fill(resolve('.'));
   await page.locator('[name=goal]').fill('支持物品堆叠与装备穿戴；实现方式需汇报，提交须审批。');
   await page.getByRole('button',{name:'保存',exact:true}).click();
-  await page.getByRole('heading',{name:'背包模块 · 界面验收'}).waitFor();
+  await page.getByRole('heading',{name:/背包模块 · 界面验收/}).waitFor();
   for(let i=0;i<5;i++) {
     const approve=page.locator('[data-action=approve][data-op=approve]');
     await approve.first().waitFor();
@@ -34,11 +34,33 @@ try {
     await page.locator('dialog button[type=submit]').click();
     await page.waitForTimeout(900);
   }
-  await page.getByRole('heading',{name:'背包模块 · 界面验收'}).waitFor();
-  await page.locator('[data-action=panel][data-panel=tasks]').click();
+  await page.getByRole('heading',{name:/背包模块 · 界面验收/}).waitFor();
+  await page.locator('.tabs [data-action=panel][data-panel=tasks]').click();
   assert.equal(await page.locator('.card.task').count(),5);
   await mkdir('.product-review/screenshots',{recursive:true});
   await page.screenshot({path:'.product-review/screenshots/workspace.png',fullPage:true});
+  await page.getByRole('button',{name:'收起项目侧栏',exact:true}).first().click();
+  assert.equal(await page.locator('.panel').count(),0);
+  await page.getByRole('button',{name:'群成员',exact:true}).click();
+  assert.equal(await page.locator('.member').count(),5);
+  await page.locator('.member [data-action=mentionEmployee]').first().click();
+  assert((await page.getByRole('textbox',{name:'消息输入框',exact:true}).inputValue()).startsWith('@'));
+  await page.getByRole('textbox',{name:'消息输入框',exact:true}).fill('保留草稿');
+  await page.locator('[data-action=navigate][data-view=employees]').click();
+  await page.locator('[data-action=navigate][data-view=projects]').click();
+  assert.equal(await page.getByRole('textbox',{name:'消息输入框',exact:true}).inputValue(),'保留草稿');
+  await page.getByRole('textbox',{name:'搜索会话',exact:true}).fill('不存在的项目');
+  assert.equal(await page.locator('.conversation').count(),0);
+  await page.getByRole('textbox',{name:'搜索会话',exact:true}).fill('背包');
+  assert.equal(await page.locator('.conversation').count(),1);
+  await page.getByRole('textbox',{name:'搜索会话',exact:true}).fill('');
+  await page.getByRole('textbox',{name:'消息输入框',exact:true}).fill('验证实现方向');
+  await page.getByRole('textbox',{name:'消息输入框',exact:true}).press('Shift+Enter');
+  assert((await page.getByRole('textbox',{name:'消息输入框',exact:true}).inputValue()).includes('\n'));
+  await page.getByRole('textbox',{name:'消息输入框',exact:true}).press('Enter');
+  await page.waitForTimeout(600);
+  assert.equal(await page.getByRole('textbox',{name:'消息输入框',exact:true}).inputValue(),'');
+  assert(await page.locator('.message.own .bubble').count()>0);
   await page.locator('[data-action=navigate][data-view=connections]').click();
   await page.getByRole('heading',{name:'接入中心',exact:true}).waitFor();
   await page.locator('[data-action=initPackage]').click();
