@@ -1,0 +1,12 @@
+{
+  "connection": {
+    "name": "我的 stdin Harness",
+    "type": "harness",
+    "command": "C:/path/to/node.exe",
+    "args": ["C:/path/to/harness-cli.js", "YOUR_NONINTERACTIVE_SUBCOMMAND"],
+    "promptViaStdin": true
+  },
+  "report": "占位模板，适用于能读取标准输入的 CLI 或本地适配脚本。请替换路径、子命令及实际所需的 stdin 开关。",
+  "capabilities": [],
+  "verification": []
+}

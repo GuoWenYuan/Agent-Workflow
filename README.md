@@ -23,6 +23,8 @@ npm start
 
 ## Harness 初始化
 
+完整步骤见 [接入指南](docs/接入指南.md)，可导入的 API、Harness 参数模式和 stdin 模式模板位于 [docs/connections](docs/connections)。所有模板均不包含密钥，Harness 参数须根据实际 CLI 填写。
+
 接入中心生成初始化任务包，复制给已有 Harness，导回包含 `connection` 的 JSON 结果，再单独批准测试。当前仅支持标准命令配置，不自动安装或执行任意插件包。
 
 参数数组可使用 `{prompt}` 和 `{cwd}`；可选 stdin 传入任务。直接 spawn 可执行文件，不启用 shell。Windows 的 `.cmd` CLI 请使用 `node.exe` 与对应 JavaScript 入口。输出采集不等同于原 Harness 的会话恢复或完整事件协议。

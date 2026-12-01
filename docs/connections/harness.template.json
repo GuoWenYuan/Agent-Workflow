@@ -1,0 +1,12 @@
+{
+  "connection": {
+    "name": "我的 Harness",
+    "type": "harness",
+    "command": "C:/path/to/harness.exe",
+    "args": ["YOUR_NONINTERACTIVE_SUBCOMMAND", "YOUR_PROMPT_FLAG", "{prompt}"],
+    "promptViaStdin": false
+  },
+  "report": "占位模板，尚未验证。请根据实际 CLI 文档替换命令与参数；不得直接运行占位参数。",
+  "capabilities": [],
+  "verification": []
+}
