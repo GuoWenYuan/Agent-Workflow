@@ -1,0 +1,14 @@
+{
+  "name": "agent-workflow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Personal AI team workspace with explicit approval gates",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test tests/*.test.js",
+    "check": "node scripts/check.js",
+    "scan:secrets": "node scripts/scan-secrets.js"
+  }
+}

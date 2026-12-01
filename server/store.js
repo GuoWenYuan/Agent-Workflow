@@ -1,0 +1,54 @@
+import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
+import { resolve, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+export const id = () => randomUUID();
+export const roles = ['产品经理', '架构师', '执行工程师', 'Reviewer', '交付负责人'];
+export const taskDefaults = { executionMinutes: 60, idleMinutes: 15, retries: 2, reviewRounds: 3 };
+export class Store {
+  constructor(dir) { this.dir = resolve(dir); this.tail = Promise.resolve(); }
+  async init() {
+    await mkdir(this.dir, { recursive: true, mode: 0o700 });
+    this.state = await this.read('state.json', null);
+    this.secrets = await this.read('secrets.local.json', {});
+    if (!this.state) {
+      const demo = { id: 'demo', name: '本地演示 · 不调用模型', type: 'demo', tested: true, capabilities: ['演示流程'], createdAt: Date.now() };
+      this.state = { schemaVersion: 1, connections: [demo], employees: roles.map((role, i) => ({ id: id(), name: ['林策', '顾衡', '陈砚', '周审', '许交'][i], role, connectionId: 'demo', instructions: '', maxConcurrent: 1, knowledge: [] })), projects: [], presets: [], settings: { ...taskDefaults, reportSeconds: 30 } };
+      this.state.presets.push({ id: id(), name: '我的开发团队', employeeIds: this.state.employees.map(e => e.id) });
+    }
+    for (const p of this.state.projects) {
+      if (p.status === 'running' || p.status === 'planning') {
+        p.status = 'paused';
+        p.messages.push({ id: id(), actor: '系统', type: 'event', text: '程序已恢复。上次执行状态需要核对；不会自动重跑或重复提交。', at: Date.now() });
+        for (const t of p.tasks) if (t.status === 'running') t.status = 'blocked';
+      }
+      for (const a of p.approvals) if (a.status === 'executing') { a.status = 'failed'; a.result = '程序中断。请先核对仓库状态，再准备新的审批。'; }
+    }
+    await this.save(); return this;
+  }
+  async read(name, fallback) {
+    try { return JSON.parse(await readFile(join(this.dir, name), 'utf8')); }
+    catch (e) { if (e.code === 'ENOENT') return fallback; throw new Error(`本地数据 ${name} 损坏，请从备份恢复。`); }
+  }
+  save() {
+    const payloads = [['state.json', JSON.stringify(this.state, null, 2)], ['secrets.local.json', JSON.stringify(this.secrets, null, 2)]];
+    this.tail = this.tail.catch(() => {}).then(async () => {
+      for (const [name, body] of payloads) {
+        const temp = join(this.dir, name + '.tmp');
+        await writeFile(temp, body, { mode: 0o600 });
+        await rename(temp, join(this.dir, name));
+      }
+    });
+    return this.tail;
+  }
+  redact(value) {
+    let text = typeof value === 'string' ? value : JSON.stringify(value);
+    for (const key of Object.values(this.secrets).filter(Boolean).sort((a, b) => b.length - a.length)) text = text.split(key).join('[密钥已隐藏]');
+    return text.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[密钥已隐藏]');
+  }
+  publicState() {
+    const state = JSON.parse(this.redact(this.state));
+    state.connections = state.connections.map(c => ({ ...c, hasKey: Boolean(this.secrets[c.id]) }));
+    return state;
+  }
+}

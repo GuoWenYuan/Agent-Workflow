@@ -1,0 +1,29 @@
+# Secrets and local configuration (never commit real credentials)
+.env
+.env.*
+!.env.example
+*.local.json
+*.local.yaml
+*.local.yml
+*apikey*
+*api-key*
+*api_key*
+secrets/
+credentials/
+.aws/
+*.pem
+*.key
+*.p12
+*.pfx
+# Runtime data includes private projects, messages, artifacts and keys
+.workflow/
+.product-review/
+node_modules/
+coverage/
+dist/
+release/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
