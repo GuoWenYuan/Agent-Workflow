@@ -74,7 +74,7 @@ test('JSON, missing usage, failed and truncated requests remain distinguishable'
   assert.equal(store.state.modelUsage[1].totalTokens, null); assert.equal(store.state.modelUsage[1].status, 'succeeded');
   assert.equal(store.state.modelUsage[2].status, 'failed'); assert.equal(store.state.modelUsage[2].totalTokens, null);
   assert.equal(store.state.modelUsage[3].status, 'failed'); assert.equal(store.state.modelUsage[3].totalTokens, 52);
-  const before = store.state.modelUsage.length; await engine.invokeProvider({ type: 'demo' }, 'demo', { demoDelay: 1 }); assert.equal(store.state.modelUsage.length, before);
+  const before = store.state.modelUsage.length; assert.equal(await engine.invokeProvider({ type: 'harness', command: process.execPath, args: ['-e', 'process.stdout.write("harness-output")'] }, null, {}), 'harness-output'); assert.equal(store.state.modelUsage.length, before);
 });
 test('cancellation retains reported consumption and restart marks unfinished calls', async t => {
   const controller = new AbortController();

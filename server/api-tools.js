@@ -5,7 +5,7 @@ export async function runApiTools(connection, prompt, options, request) {
   const protocol = connection.protocol ?? 'openai', history = [{ role: 'user', text: prompt }];
   const instruction = `你是 AI 员工。使用本次提供的工具在工作目录 ${options.cwd} 内完成用户任务。先读取再修改，及时说明实现方向。工具输出才是操作证据，不得虚构测试。${options.tools.definitions.some(t => t.name === 'bash') ? 'bash 使用真正的 Bash，可运行测试和本地命令。必须核对 exit_code 和输出，非零退出不能当作成功。命令以本机权限运行，不是目录沙箱；遵守项目范围，不访问凭据、不删除用户数据或改动 Git 历史。使用 write/edit 修改文件以保留撤销记录。Reviewer 只能检查与验证，不修复源码。' : '没有命令权限，不能声称运行测试。'}不得 commit、集成、推送或部署。不得读取或输出凭据。任务结束汇报文件、方法、验证及局限。`;
   const definitions = options.tools.definitions;
-  for (let round = 0; round < (options.maxToolRounds ?? 24); round++) {
+  while (true) {
     options.signal?.throwIfAborted();
     let payload, suffix = '/chat/completions';
     if (protocol === 'openai') payload = { model: connection.model, stream: false, messages: [{ role: 'system', content: instruction }, ...history.flatMap(h => h.role === 'tool' ? [{ role: 'tool', tool_call_id: h.id, content: h.text }] : h.calls ? [{ role: 'assistant', content: h.text || null, ...(h.reasoning ? { reasoning_content: h.reasoning } : {}), tool_calls: h.calls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.arguments } })) }] : [{ role: h.role, content: h.text }])], tools: definitions.map(t => ({ type: 'function', function: t })) };
@@ -29,6 +29,7 @@ export async function runApiTools(connection, prompt, options, request) {
       }
       payload = { systemInstruction: { parts: [{ text: instruction }] }, contents, tools: [{ functionDeclarations: definitions }] };
     }
+    options.onPhase?.('waiting');
     const result = await request(payload, suffix);
     let text = '', calls = [], parts;
     if (protocol === 'openai') {
@@ -51,10 +52,10 @@ export async function runApiTools(connection, prompt, options, request) {
     if (typeof text !== 'string' || !text && !calls.length) throw new Error('服务未返回兼容的文本或工具结果');
     if (text) options.onProgress?.(text);
     if (!calls.length) return text;
-    if (calls.length > 32) throw new Error('单轮工具调用数量超出限制');
     history.push({ role: 'assistant', text, calls, parts, output: result.output, reasoning: result.choices?.[0]?.message?.reasoning_content });
     for (const call of calls) {
       options.signal?.throwIfAborted();
+      options.onPhase?.('tool', call.name);
       let resultText;
       try {
         const args = JSON.parse(call.arguments);
@@ -66,5 +67,4 @@ export async function runApiTools(connection, prompt, options, request) {
       history.push({ role: 'tool', id: call.id, name: call.name, text: resultText });
     }
   }
-  throw new Error('已达到工具循环上限，当前文件与撤销记录已保存，请核对后继续');
 }

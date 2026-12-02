@@ -40,7 +40,6 @@ const server = http.createServer(async (req, res) => {
       const data = await body(req); let result = {};
       if (path === '/api/connections') {
         const c = validateConnection(data); c.id = data.id || id(); c.tested = false; c.createdAt = Date.now();
-        if (store.state.connections.some(old => old.id === c.id && old.type === 'demo')) throw new Error('不能覆盖演示接入');
         if ([...store.activity.values()].some(a => store.state.employees.find(e => e.id === a.employeeId)?.connectionId === c.id)) throw new Error('该接入正在使用，请等待调用完成后修改');
         store.state.connections = store.state.connections.filter(old => old.id !== c.id); store.state.connections.push(c);
         if (data.clearKey === true || c.type !== 'api') delete store.secrets[c.id];
@@ -51,7 +50,7 @@ const server = http.createServer(async (req, res) => {
         try { result = { models: await listModels(data, key, { timeoutMs: 15000 }) }; }
         catch (error) { throw new Error(key ? error.message.split(key).join('[密钥已隐藏]') : error.message); }
       } else if (path === '/api/connections/copy') {
-        const old = store.state.connections.find(c => c.id === data.id && c.type !== 'demo');
+        const old = store.state.connections.find(c => c.id === data.id);
         if (!old) throw new Error('请选择可复制的接入');
         const c = { ...old, id: id(), name: `${old.name} · 副本`, tested: false, createdAt: Date.now() };
         delete c.testReport; delete c.testedAt;
@@ -61,10 +60,10 @@ const server = http.createServer(async (req, res) => {
       } else if (path === '/api/connections/delete') {
         if (data.confirmed !== true) throw new Error('删除接入需要确认');
         if (store.state.employees.some(e => e.connectionId === data.id)) throw new Error('请先为引用此配置的员工更换接入');
-        if (!store.state.connections.some(c => c.id === data.id && c.type !== 'demo')) throw new Error('请选择可删除的接入');
+        if (!store.state.connections.some(c => c.id === data.id)) throw new Error('请选择可删除的接入');
         store.state.connections = store.state.connections.filter(c => c.id !== data.id); delete store.secrets[data.id];
       } else if (path === '/api/connections/test') {
-        const c = store.state.connections.find(c => c.id === data.id); if (!c || c.type === 'demo') throw new Error('请选择接入');
+        const c = store.state.connections.find(c => c.id === data.id); if (!c) throw new Error('请选择接入');
         if ([...store.activity.values()].some(a => store.state.employees.find(e => e.id === a.employeeId)?.connectionId === c.id)) throw new Error('该接入正在使用，请等待调用完成后测试');
         c.tested = false; delete c.testReport; await engine.save();
         const output = await engine.invokeProvider(c, '这是用户批准的接入测试。只输出 CONNECTION_OK；不要修改文件，不要执行提交。', { kind: 'test', cwd: root, timeoutMs: 30000 });
@@ -98,13 +97,15 @@ const server = http.createServer(async (req, res) => {
           if (!String(data.note ?? '').trim() || !store.state.employees.some(e => e.id === data.employeeId)) throw new Error('请选择员工并填写经过核实的候选经验');
           engine.approval(p, 'memory', '长期经验待审批', String(data.note), { employeeId: data.employeeId });
         } else throw new Error('未知项目操作');
+      } else if (path === '/api/project/delete') {
+        await engine.deleteProject(data.projectId, data.confirmed);
       } else if (path === '/api/employee/message') {
         const e = store.state.employees.find(e => e.id === data.employeeId);
         const text = String(data.text ?? '').trim();
         if (!e || !text) throw new Error('请选择员工并填写消息');
         const c = engine.connection(e);
         if (store.activity.has(e.id)) throw new Error('员工正在工作，请等待本次调用完成');
-        if (c.type === 'harness') throw new Error('命令 Harness 请在绑定工作区的项目群聊中使用；员工单聊当前支持 API 与演示接入。');
+        if (c.type === 'harness') throw new Error('命令 Harness 请在绑定工作区的项目群聊中使用；员工单聊当前支持 API 接入。');
         const messages = store.state.employeeChats[e.id] ??= [];
         messages.push({ id: id(), actor: '你', text: store.redact(text), type: 'user', at: Date.now() });
         await engine.save();
@@ -157,7 +158,7 @@ const server = http.createServer(async (req, res) => {
       await engine.save(); return json(res, 200, { ...result, state: store.publicState() });
     }
     if (req.method !== 'GET') return json(res, 404, { error: '接口不存在' });
-    const files = { '/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css' };
+    const files = { '/': 'index.html', '/app.js': 'app.js', '/live-view.js': 'live-view.js', '/style.css': 'style.css' };
     if (path === '/usage.js') {
       res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
       return res.end(await readFile(join(root, 'server', 'usage.js')));

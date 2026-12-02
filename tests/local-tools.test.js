@@ -17,6 +17,23 @@ async function fixture(t) {
   return { dir, cwd, tools, changes, backupDir };
 }
 
+test('direct work with no observable progress stops, records its reason and clears busy state', async t => {
+  const { dir, cwd } = await fixture(t);
+  const store = await new Store(join(dir, 'idle-runtime')).init(), engine = new Engine(store);
+  const c = { id: 'idle-api', type: 'api', tested: true, model: 'mock', protocol: 'openai' };
+  store.state.connections.push(c); const e = store.state.employees[2]; e.connectionId = c.id;
+  const p = engine.createProject({ name: 'idle direct work', directory: cwd, goal: 'wait', employeeIds: store.state.employees.map(e => e.id) });
+  p.taskLimits.idleMinutes = .002;
+  engine.invokeProvider = async (_connection, _prompt, options) => new Promise((resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+  });
+  await assert.rejects(engine.directWork(p, e, '执行检查'), /连续无有效进展/);
+  assert.equal(p.tasks.at(-1).status, 'blocked');
+  assert.match(p.tasks.at(-1).report, /连续无有效进展/);
+  assert(p.messages.some(m => m.text.includes('连续无有效进展')));
+  assert.equal(store.activity.size, 0); assert.equal(engine.directActive.size, 0);
+});
+
 test('local read/write/edit/list perform real changes and undo preserves the original', async t => {
   const { cwd, tools, changes } = await fixture(t);
   await writeFile(join(cwd, 'file.txt'), 'first\r\nsecond\r\n');

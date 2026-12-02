@@ -19,16 +19,26 @@ export async function findBash() {
   // Avoid System32/bash.exe: that is a WSL launcher with different filesystem semantics.
   for (const candidate of candidates) {
     if (/[/\\]System32[/\\]/i.test(candidate)) continue;
-    try { await access(candidate); return candidate; } catch {}
+    try {
+      // Git's bin/bash.exe launcher can exit before usr/bin/bash.exe, losing
+      // the root PID needed by taskkill /T while descendants hold our pipes.
+      const direct = /[/\\]bin[/\\]bash\.exe$/i.test(candidate) ? join(dirname(dirname(candidate)), 'usr', 'bin', 'bash.exe') : candidate;
+      try { await access(direct); return direct; } catch {}
+      await access(candidate); return candidate;
+    } catch {}
   }
   throw new Error('未找到 Bash。请安装 Git for Windows，或用 WORKFLOW_BASH 指定 bash.exe 的完整路径；不会自动安装。');
 }
 
-function shellEnvironment() {
+function shellEnvironment(bash) {
   const env = {};
   // Do not forward provider keys or the server's runtime configuration to tools.
   const allowed = /^(PATH|PATHEXT|SystemRoot|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|ProgramFiles|ProgramFiles\(x86\)|LANG|LC_ALL|NUMBER_OF_PROCESSORS)$/i;
   for (const [name, value] of Object.entries(process.env)) if (allowed.test(name)) env[name] = value;
+  if (process.platform === 'win32') {
+    const pathKey = Object.keys(env).find(k => k.toUpperCase() === 'PATH') ?? 'PATH';
+    env[pathKey] = `${dirname(bash)};${join(dirname(dirname(dirname(bash))), 'mingw64', 'bin')};${env[pathKey] ?? ''}`;
+  }
   return { ...env, BASH_ENV: '', ENV: '', GIT_TERMINAL_PROMPT: '0', CI: '1', NO_COLOR: '1' };
 }
 
@@ -48,17 +58,27 @@ export async function executeBash({ command, timeout = 120 }, { cwd, signal, sec
   await onStart({ shell: bash, command, timeout }); signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const startedAt = Date.now();
-    const child = spawn(bash, ['--noprofile', '--norc', '-c', command], { cwd, env: shellEnvironment(), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
-    let output = '', bytes = 0, truncated = false, reason = '', settled = false, killing;
+    // Keep Bash alive for background jobs so termination still has a live
+    // process-tree root. Preserve the command's exit status after waiting.
+    const script = `trap 'workflow_exit_status=$?; trap - EXIT; wait; exit "$workflow_exit_status"' EXIT\n${command}`;
+    const child = spawn(bash, ['--noprofile', '--norc', '-c', script], { cwd, env: shellEnvironment(bash), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '', bytes = 0, truncated = false, reason = '', settled = false, killing, stopTimer;
     const outDecoder = new TextDecoder(), errDecoder = new TextDecoder();
     const stop = why => {
-      if (reason) return; reason = why;
+      if (reason || settled) return; reason = why;
+      onProgress(`\nBash：${why}，正在停止进程\n`);
       if (child.pid && process.platform === 'win32') {
         killing = new Promise(r => {
           const killer = spawn(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
           killer.once('error', () => { child.kill(); r(); }); killer.once('close', r);
         });
       } else if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } }
+      // A broken termination command or inherited pipe must not hold a task
+      // forever. This reports failure, not successful descendant termination.
+      stopTimer = setTimeout(() => {
+        child.stdout.destroy(); child.stderr.destroy();
+        finish(null, child.exitCode, child.signalCode).catch(reject);
+      }, 2000);
     };
     const timer = setTimeout(() => stop('命令执行超时'), Math.ceil(timeout * 1000));
     const abort = () => stop('命令已停止'); signal?.addEventListener('abort', abort, { once: true }); if (signal?.aborted) abort();
@@ -71,7 +91,8 @@ export async function executeBash({ command, timeout = 120 }, { cwd, signal, sec
     };
     child.stdout.on('data', chunk => capture(chunk, outDecoder)); child.stderr.on('data', chunk => capture(chunk, errDecoder));
     const finish = async (error, code, stopSignal) => {
-      if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener('abort', abort); await killing;
+      if (settled) return; settled = true; clearTimeout(timer); clearTimeout(stopTimer); signal?.removeEventListener('abort', abort);
+      if (killing) await Promise.race([killing, new Promise(r => { const timer = setTimeout(r, 1000); timer.unref(); })]);
       output += outDecoder.decode() + errDecoder.decode();
       const redacted = redactShellText(output, secrets), lines = redacted.split('\n');
       const safeOutput = lines.slice(-2000).join('\n');

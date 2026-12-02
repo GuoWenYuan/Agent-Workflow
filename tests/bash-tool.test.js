@@ -71,6 +71,26 @@ test('Bash timeout kills child processes before they can write a later marker', 
   await assert.rejects(readFile(join(cwd, 'marker.txt')), { code: 'ENOENT' });
 });
 
+test('background jobs holding pipes respect timeout after the command body exits', async t => {
+  const { tools, cwd, shellRuns } = await fixture(t);
+  const started = Date.now();
+  await assert.rejects(tools.execute('bash', { command: '(sleep 2; printf orphan > background-marker.txt) & printf parent-finished', timeout: .15 }), /超时/);
+  assert(Date.now() - started < 3500, 'timeout must return within the bounded termination grace');
+  assert.equal(shellRuns[0].status, 'failed');
+  await new Promise(r => setTimeout(r, 2100));
+  await assert.rejects(readFile(join(cwd, 'background-marker.txt')), { code: 'ENOENT' });
+});
+
+test('background service holding pipes is terminated on user cancellation', async t => {
+  const controller = new AbortController();
+  const { tools } = await fixture(t, { signal: controller.signal });
+  const started = Date.now();
+  const pending = tools.execute('bash', { command: 'sleep 30 & printf parent-finished' });
+  setTimeout(() => controller.abort(), 150);
+  await assert.rejects(pending, /停止/);
+  assert(Date.now() - started < 3500);
+});
+
 test('every API protocol uses all four tools to write, read, edit and test real files', async t => {
   for (const protocol of ['openai', 'responses', 'anthropic', 'gemini']) await t.test(protocol, async t => {
     const { dir, cwd } = await fixture(t), store = await new Store(join(dir, 'runtime')).init(), engine = new Engine(store);

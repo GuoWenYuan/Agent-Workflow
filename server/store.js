@@ -12,10 +12,14 @@ export class Store {
     this.state = await this.read('state.json', null);
     this.secrets = await this.read('secrets.local.json', {});
     if (!this.state) {
-      const demo = { id: 'demo', name: '本地演示 · 不调用模型', type: 'demo', tested: true, capabilities: ['演示流程'], createdAt: Date.now() };
-      this.state = { schemaVersion: 1, connections: [demo], employees: roles.map((role, i) => ({ id: id(), name: ['林策', '顾衡', '陈砚', '周审', '许交'][i], role, connectionId: 'demo', instructions: '', maxConcurrent: 1, knowledge: [] })), projects: [], presets: [], settings: { ...taskDefaults, reportSeconds: 30 } };
+      this.state = { schemaVersion: 1, connections: [], employees: roles.map((role, i) => ({ id: id(), name: ['林策', '顾衡', '陈砚', '周审', '许交'][i], role, connectionId: null, instructions: '', maxConcurrent: 1, knowledge: [] })), projects: [], presets: [], settings: { ...taskDefaults, reportSeconds: 30 } };
       this.state.presets.push({ id: id(), name: '我的开发团队', employeeIds: this.state.employees.map(e => e.id) });
     }
+    // The local demo connection was removed; drop it from existing data and unbind employees that referenced it.
+    this.state.connections ??= [];
+    const demoIds = new Set(this.state.connections.filter(c => c.type === 'demo').map(c => c.id).concat('demo'));
+    if (this.state.connections.some(c => c.type === 'demo')) this.state.connections = this.state.connections.filter(c => c.type !== 'demo');
+    for (const e of this.state.employees) if (demoIds.has(e.connectionId)) e.connectionId = null;
     this.state.employeeChats ??= {};
     this.state.modelUsage ??= [];
     for (const c of this.state.connections) if (c.type === 'api') c.capabilities = ['文本生成', '本地读取／目录浏览（工作台工具）', '本地写入／精确编辑（任务授权）', 'Bash 命令／测试（本机权限，任务授权）'];
@@ -59,6 +63,7 @@ export class Store {
     state.connections = state.connections.map(c => ({ ...c, hasKey: Boolean(this.secrets[c.id]) }));
     state.activity = [...this.activity.values()].map(({ controller, ...activity }) => activity);
     delete state.deletedEmployees;
+    delete state.deletedProjects;
     return state;
   }
 }

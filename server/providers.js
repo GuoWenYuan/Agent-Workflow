@@ -93,13 +93,6 @@ export function runCommand(command, args, { cwd, signal, onProgress = () => {}, 
 }
 
 export async function callProvider(connection, key, prompt, options = {}) {
-  if (connection.type === 'demo') {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(resolve, options.demoDelay ?? 350);
-      options.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('执行已暂停')); }, { once: true });
-    });
-    return '[本地演示] 已按任务说明整理方向与成果。本次仅演示协作与审批流程，没有调用 AI，也没有修改项目代码。';
-  }
   if (connection.type === 'api') {
     if (options.tools && !options.payload) return runApiTools(connection, prompt, options, (payload, suffix) => options.request ? options.request(payload, suffix) : callProvider(connection, key, prompt, { ...options, tools: undefined, payload, suffix }));
     const signal = AbortSignal.any([options.signal ?? new AbortController().signal, AbortSignal.timeout(options.timeoutMs ?? 120000)]);

@@ -18,8 +18,12 @@ export class Engine {
   }
   employee(p, role) { return this.store.state.employees.find(e => p.employeeIds.includes(e.id) && e.role === role); }
   connection(e) {
-    const c = this.store.state.connections.find(c => c.id === e?.connectionId);
-    if (!c || !c.tested) throw new Error(`${e?.name ?? '员工'} 的接入未测试通过`); return c;
+    if (!e) throw new Error('员工不存在，请重新分配负责人');
+    if (!e.connectionId) throw new Error(`${e.name} 还未配置接入，请先在接入中心添加并测试`);
+    const c = this.store.state.connections.find(c => c.id === e.connectionId);
+    if (!c) throw new Error(`${e.name} 的接入配置不存在，请重新选择`);
+    if (!c.tested) throw new Error(`${e.name} 的接入未测试通过`);
+    return c;
   }
   async invokeProvider(connection, prompt, options = {}) {
     if (connection.type === 'api' && options.tools && !options.payload) {
@@ -69,6 +73,16 @@ export class Engine {
     const signal = AbortSignal.any([options.signal ?? controller.signal, controller.signal, AbortSignal.timeout(options.timeoutMs ?? 120000)]);
     const activity = { employeeId: e.id, projectId: options.projectId ?? null, taskId: options.taskId ?? null, kind: options.kind ?? 'chat', provider: connection.type, phase: 'waiting', startedAt: Date.now(), lastOutputAt: null, outputChars: 0, controller };
     this.store.activity.set(e.id, activity); let lastBroadcast = 0;
+    let lastProgress = Date.now();
+    const monitor = setInterval(() => {
+      if (options.idleTimeoutMs && Date.now() - lastProgress >= options.idleTimeoutMs && !signal.aborted) {
+        controller.abort(new Error('连续无有效进展已达到上限，调用已停止，请核对当前成果'));
+      }
+      if (activity.phase === 'receiving' && Date.now() - lastProgress > 2000) {
+        activity.phase = activity.toolName ? 'tool' : 'waiting';
+        this.broadcast(this.store.publicState());
+      }
+    }, Math.min(500, options.idleTimeoutMs ?? 500));
     this.broadcast(this.store.publicState());
     try {
       if (connection.type === 'api' && options.localFiles) {
@@ -76,18 +90,24 @@ export class Engine {
         const operation = { id: id(), cwd: options.cwd, changes: [], shellRuns: [], at: Date.now() };
         t.fileOperations ??= []; t.fileOperations.push(operation);
         options.tools = await this.fileTools(operation, signal, options.writable, options.commands, chunk => {
-          activity.phase = 'receiving'; activity.lastOutputAt = Date.now(); activity.outputChars += chunk.length;
+          lastProgress = Date.now();
+          activity.phase = signal.aborted ? 'stopping' : 'receiving'; activity.lastOutputAt = Date.now(); activity.outputChars += chunk.length;
           options.onProgress?.(chunk); this.broadcast(this.store.publicState());
         });
       }
-      const output = await this.invokeProvider(connection, prompt, { ...options, employeeId: e.id, signal, onProgress: chunk => {
-        activity.phase = 'receiving'; activity.lastOutputAt = Date.now(); activity.outputChars += chunk.length;
+      const output = await this.invokeProvider(connection, prompt, { ...options, employeeId: e.id, signal, onPhase: (phase, toolName) => {
+        activity.phase = signal.aborted ? 'stopping' : phase; activity.toolName = toolName ?? null;
+        this.broadcast(this.store.publicState());
+      }, onProgress: chunk => {
+        lastProgress = Date.now();
+        activity.phase = signal.aborted ? 'stopping' : 'receiving'; activity.lastOutputAt = Date.now(); activity.outputChars += chunk.length;
         options.onProgress?.(chunk);
         if (Date.now() - lastBroadcast > 200) { lastBroadcast = Date.now(); this.broadcast(this.store.publicState()); }
       } });
       if (signal.aborted || !this.store.state.employees.some(employee => employee.id === e.id)) throw new Error('调用已停止，未接纳后续回复');
       return output;
     } catch (error) {
+      if (signal.aborted && signal.reason instanceof Error) throw signal.reason;
       if (!signal.aborted) {
         const text = `调用失败：${this.store.redact(error.message)}`;
         if (options.projectId) this.message(this.project(options.projectId), e.name, text);
@@ -96,6 +116,7 @@ export class Engine {
       }
       throw error;
     } finally {
+      clearInterval(monitor);
       if (this.store.activity.get(e.id) === activity) this.store.activity.delete(e.id);
       this.broadcast(this.store.publicState());
     }
@@ -123,12 +144,12 @@ export class Engine {
     this.message(p, e.name, `${t.name} 开始。\n${t.method}\n工作目录：${cwd}`, 'task', t.id); await this.save();
     try {
       if (connection.type !== 'api') p.usage.calls++;
-      const output = await this.invoke(e, connection, `项目：${p.name}\n角色：${e.role}，${e.name}\n员工规范：${e.instructions}\n生效决定：${JSON.stringify(p.decisions)}\n项目知识：${JSON.stringify(p.knowledge)}\n用户直接指令：${text}\n此前成果：${t.versions.at(-1)?.text ?? ''}\n用户授权本次本地文件工作，直接执行；先简述实现方向，完成后报告实际修改和验证。不得提交、集成、推送或部署。`, { projectId: p.id, taskId: t.id, kind: 'task', cwd, timeoutMs: p.taskLimits.executionMinutes * 60000, localFiles: true, writable: true, commands: true, onProgress: chunk => { t.liveOutput = ((t.liveOutput ?? '') + this.store.redact(chunk)).slice(-16000); } });
+      const output = await this.invoke(e, connection, `项目：${p.name}\n角色：${e.role}，${e.name}\n员工规范：${e.instructions}\n生效决定：${JSON.stringify(p.decisions)}\n项目知识：${JSON.stringify(p.knowledge)}\n用户直接指令：${text}\n此前成果：${t.versions.at(-1)?.text ?? ''}\n用户授权本次本地文件工作，直接执行；先简述实现方向，完成后报告实际修改和验证。不得提交、集成、推送或部署。`, { projectId: p.id, taskId: t.id, kind: 'task', cwd, timeoutMs: p.taskLimits.executionMinutes * 60000, idleTimeoutMs: p.taskLimits.idleMinutes * 60000, localFiles: true, writable: true, commands: true, onProgress: chunk => { t.liveOutput = ((t.liveOutput ?? '') + this.store.redact(chunk)).slice(-16000); } });
       const version = { id: id(), text: this.store.redact(output), at: Date.now(), provider: connection.type };
       t.versions.push(version); t.versionId = version.id; t.status = 'done'; t.stage = t.fileOperations?.some(o=>o.shellRuns?.length) ? '直接工作完成，命令副作用需核对；可返工' : '直接工作完成，可返工或撤销'; this.updateReport(p, t, version.text);
       p.artifacts.push({ id: id(), taskId: t.id, name: t.name, versionId: version.id, text: version.text, at: Date.now() });
       this.message(p, e.name, output, 'reply', t.id);
-    } catch (error) { t.status = 'blocked'; t.stage = '直接工作已停止，核对已保存改动后返工或撤销'; this.updateReport(p, t, this.store.redact(error.message)); throw error; }
+    } catch (error) { t.status = 'blocked'; t.stage = '直接工作已停止，核对已保存改动后返工或撤销'; this.updateReport(p, t, this.store.redact(error.message)); this.message(p, '系统', `${t.name} 已停止：${error.message}`, 'event', t.id); throw error; }
     finally {
       if (connection.type === 'harness' || t.fileOperations?.some(o => !o.undone && (o.changes.length || o.shellRuns?.length))) this.invalidateFileReview(p);
       await this.save();
@@ -184,6 +205,15 @@ export class Engine {
     }
     await this.save();
   }
+  async deleteProject(projectId, confirmed) {
+    if (confirmed !== true) throw new Error('删除群聊需要确认');
+    const p = this.store.state.projects.find(p => p.id === projectId);
+    if (!p) throw new Error('群聊不存在或已经删除');
+    if (this.active.has(p.id) || this.directActive.has(p.id) || [...this.store.activity.values()].some(a => a.projectId === p.id)) throw new Error('群聊仍有调用正在执行，请先取消项目并等待停止后再删除');
+    (this.store.state.deletedProjects ??= []).push({ id: p.id, name: p.name, directory: p.directory, deletedAt: Date.now() });
+    this.store.state.projects = this.store.state.projects.filter(x => x.id !== p.id);
+    await this.save();
+  }
   createProject(input) {
     const employeeIds = [...new Set(input.employeeIds ?? [])];
     const p = { id: id(), name: String(input.name ?? '').trim(), directory: String(input.directory ?? '').trim(), goal: String(input.goal ?? '').trim(), employeeIds, status: 'draft', createdAt: Date.now(), tasks: [], messages: [], approvals: [], decisions: [], knowledge: [], artifacts: [], usage: { calls: 0, executionMs: 0 }, limits: { calls: input.maxCalls ? Number(input.maxCalls) : null, concurrent: 1, runWindow: null }, taskLimits: { ...this.store.state.settings }, mode: input.mode === 'code' ? 'code' : 'documents' };
@@ -209,7 +239,7 @@ export class Engine {
     p.tasks = labels.map((name, i) => ({ id: id(), name, employeeId: this.employee(p, roles[i]).id, role: roles[i], goal: p.goal, method: template?.workflow?.find(x => x.role === roles[i])?.method ?? methods[i], status: 'pending', stage: '', dependencies: [], report: '', history: [], versions: [], rounds: 0 }));
     p.tasks.forEach((t, i) => { t.dependencies = i ? [p.tasks[i - 1].id] : []; });
     p.status = 'awaiting_start';
-    this.approval(p, 'start', '请确认项目启动计划', `目标：${p.goal}\n路线：需求规划 → 架构 → 执行 → 独立 Review → 交付准备。\n实现模式：${p.mode === 'code' ? 'Git 独立工作区；员工串行执行，批准后本地提交和集成' : '方案与文档成果，不自动执行代码'}。\n本计划由模板生成，尚未由模型分析；批准后产品经理先交付详细需求和验收建议。\n接入含演示员工时，对应结果仅为演示。\n调用上限：${p.limits.calls ?? '无限制'}；任务执行 ${p.taskLimits.executionMinutes} 分钟，无有效进展 ${p.taskLimits.idleMinutes} 分钟。`, { version: 1 });
+    this.approval(p, 'start', '请确认项目启动计划', `目标：${p.goal}\n路线：需求规划 → 架构 → 执行 → 独立 Review → 交付准备。\n实现模式：${p.mode === 'code' ? 'Git 独立工作区；员工串行执行，批准后本地提交和集成' : '方案与文档成果，不自动执行代码'}。\n本计划由模板生成，尚未由模型分析；批准后产品经理先交付详细需求和验收建议。\n调用上限：${p.limits.calls ?? '无限制'}；任务执行 ${p.taskLimits.executionMinutes} 分钟，无有效进展 ${p.taskLimits.idleMinutes} 分钟。`, { version: 1 });
   }
   async decide(pid, aid, action, note = '') {
     const p = this.project(pid), a = p.approvals.find(a => a.id === aid);
@@ -324,7 +354,7 @@ export class Engine {
         }
         if (['产品经理', '架构师'].includes(t.role)) {
           t.status = 'review'; p.status = 'awaiting_decision';
-          this.approval(p, 'stage', `${t.role === '产品经理' ? '详细需求与验收标准' : '架构与实现方案'}待确认`, `${connection.type === 'demo' ? '这是演示结果，需真实接入后完善。\n' : ''}${version.text}\n确认本版本后才推进下一阶段。`, { taskId: t.id, versionId: t.versionId });
+          this.approval(p, 'stage', `${t.role === '产品经理' ? '详细需求与验收标准' : '架构与实现方案'}待确认`, `${version.text}\n确认本版本后才推进下一阶段。`, { taskId: t.id, versionId: t.versionId });
           await this.save(); break;
         }
         if (t.role === 'Reviewer') {
@@ -334,11 +364,11 @@ export class Engine {
             p.reviewedHash = reviewEnd;
           }
           t.status = 'review'; p.status = 'awaiting_review';
-          this.approval(p, 'review', '请核查独立 Review 结论', `${connection.type === 'demo' ? '这是演示结果，不代表代码已检查。\n' : ''}${version.text}\n用户核查后可批准继续；存在问题时使用返工。`, { taskId: t.id, versionId: t.versionId });
+          this.approval(p, 'review', '请核查独立 Review 结论', `${version.text}\n用户核查后可批准继续；存在问题时使用返工。`, { taskId: t.id, versionId: t.versionId });
           // MVP requires human validation of reviewer output, never trusts a model token as proof.
           await this.save(); break;
         }
-        t.status = 'done'; this.message(p, e.name, `${t.name} 阶段成果已生成，可在任务卡片查看。${connection.type === 'demo' ? '本次为演示。' : ''}`, 'task', t.id);
+        t.status = 'done'; this.message(p, e.name, `${t.name} 阶段成果已生成，可在任务卡片查看。`, 'task', t.id);
         await this.save();
       }
     } finally {

@@ -90,6 +90,10 @@ test('truncated stream and HTTP failures cannot become completed output', async 
 
 test('deletion requires one confirmation, stops active task and preserves history', async t => {
   const { store, engine, dir } = await fixture(t);
+  // The local demo connection was removed, so this test binds a real channel that stays busy.
+  const channel = { id: 'harness-busy', name: 'harness busy', type: 'harness', tested: true, command: process.execPath, args: ['-e', 'setTimeout(() => process.stdout.write("working"), 5000)'], capabilities: [] };
+  store.state.connections.push(channel);
+  for (const employee of store.state.employees) employee.connectionId = channel.id;
   const e = store.state.employees[0];
   const p = engine.createProject({ name: 'deletion', goal: 'g', directory: '.', employeeIds: store.state.employees.map(e => e.id) }); engine.buildPlan(p);
   store.state.employeeChats[e.id] = [{ text: 'preserved history' }]; e.knowledge.push({ text: 'preserved experience' });
