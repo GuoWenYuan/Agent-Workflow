@@ -4,6 +4,7 @@ import { normalizeUsage, summarizeUsage } from './usage.js';
 import { prepareWorkspace, snapshot, submitApproved } from './git.js';
 import { createLocalTools } from './local-tools.js';
 import { join } from 'node:path';
+import { parseProposal, validatePlan, isPlanConfirmation } from './planning.js';
 
 export class Engine {
   constructor(store, broadcast = () => {}) { this.store = store; this.broadcast = broadcast; this.active = new Map(); this.directActive = new Set(); }
@@ -241,15 +242,91 @@ export class Engine {
     p.status = 'awaiting_start';
     this.approval(p, 'start', '请确认项目启动计划', `目标：${p.goal}\n路线：需求规划 → 架构 → 执行 → 独立 Review → 交付准备。\n实现模式：${p.mode === 'code' ? 'Git 独立工作区；员工串行执行，批准后本地提交和集成' : '方案与文档成果，不自动执行代码'}。\n本计划由模板生成，尚未由模型分析；批准后产品经理先交付详细需求和验收建议。\n调用上限：${p.limits.calls ?? '无限制'}；任务执行 ${p.taskLimits.executionMinutes} 分钟，无有效进展 ${p.taskLimits.idleMinutes} 分钟。`, { version: 1 });
   }
+  members(p) { return this.store.state.employees.filter(e => p.employeeIds.includes(e.id)); }
+  async managerCall(p, prompt, signal) {
+    if (p.limits.calls !== null && p.usage.calls >= p.limits.calls) throw new Error('调用预算已达到上限，请调整限制');
+    const e = this.employee(p, '产品经理'), c = this.connection(e);
+    if (c.type !== 'api') p.usage.calls++;
+    const cwd = p.git?.workspace ?? p.directory;
+    const tools = c.type === 'api' ? await createLocalTools({ cwd, writable: false, commands: false, signal, secrets: Object.values(this.store.secrets) }) : undefined;
+    return this.invoke(e, c, prompt + '\n可按需使用只读文件工具核实现状；结论依据不足时明确标注，不编造执行或验证证据。', { projectId: p.id, kind: 'task', cwd, tools, signal, timeoutMs: p.taskLimits.executionMinutes * 60000, idleTimeoutMs: p.taskLimits.idleMinutes * 60000 });
+  }
+  async managerMessage(p, text) {
+    if (this.active.has(p.id) || this.directActive.has(p.id) || [...this.store.activity.values()].some(a => a.projectId === p.id)) throw new Error('项目正在工作，请先暂停并等待停止再调整计划');
+    if (['cancelled', 'completed'].includes(p.status)) throw new Error('项目已经结束，请创建新项目');
+    if (isPlanConfirmation(text)) {
+      const pending = p.approvals.filter(a => a.kind === 'plan' && ['pending', 'deferred'].includes(a.status));
+      if (pending.length !== 1) throw new Error('没有唯一的待确认任务计划，请先让产品经理生成计划；提交和验收请使用对应审批卡片');
+      return this.decide(p.id, pending[0].id, 'approve', text);
+    }
+    const controller = new AbortController(); this.active.set(p.id, controller);
+    try {
+      this.message(p, this.employee(p, '产品经理').name, '正在结合最新群聊和群成员整理计划；确认后将实际派发任务。'); await this.save();
+      const output = await this.managerCall(p, `你是本群产品经理，负责规划、人员调配、进度和返工。\n项目目标：${p.goal}\n最新用户消息：${text}\n最近群聊（按时间，旧任务和旧建议不能覆盖最新需求）：${JSON.stringify(p.messages.slice(-16))}\n生效决定：${JSON.stringify(p.decisions)}\n已有任务及成果：${JSON.stringify(p.tasks.map(t => ({ name: t.name, status: t.status, report: t.report })))}\n可用群成员：${JSON.stringify(this.members(p).map(e => ({ id: e.id, name: e.name, role: e.role, instructions: e.instructions })))}\n只做规划，不执行文件修改和命令。普通问题输出 JSON {"kind":"reply","text":"回答"}；关键问题未明确时输出同格式提出问题。新任务或调整计划输出 JSON {"kind":"plan","summary":"目标范围、实现路线、假设和不包含的工作","tasks":[{"key":"唯一标识","name":"任务名称","employeeId":"群成员ID","goal":"具体目标","method":"实现方式","acceptance":"可验证验收标准","dependencies":["上游标识"]}]}。按最新需求拆解，可自由选择群内同角色员工和任务数量，不要求固定五阶段。须包含执行工程师实现、不同员工的独立 Reviewer 核查所有实现、依赖 Review 的交付准备。只列本次任务，不重跑历史任务。批准计划后常规架构与实现自动推进，重要方向变化用 REQUEST_DECISION，提交具体版本与最终验收由用户确认。仅输出完整 JSON。`, controller.signal);
+      if (controller.signal.aborted) throw new Error('规划已停止');
+      const proposal = parseProposal(output);
+      if (proposal.kind === 'reply' && typeof proposal.text === 'string') { this.message(p, this.employee(p, '产品经理').name, proposal.text, 'reply'); await this.save(); return; }
+      if (proposal.kind !== 'plan') throw new Error('未知规划结果，未创建任务');
+      const tasks = validatePlan(proposal, this.members(p));
+      for (const a of p.approvals) if (['pending', 'deferred'].includes(a.status) && ['start', 'plan', 'continue', 'submit', 'acceptance'].includes(a.kind)) a.status = 'superseded';
+      const plan = { id: id(), summary: this.store.redact(proposal.summary), tasks: JSON.parse(this.store.redact(tasks)), at: Date.now() };
+      this.approval(p, 'plan', '请确认产品经理任务计划', `${plan.summary}\n\n${plan.tasks.map(t => `${t.name} → ${t.employeeName}（${t.role}）\n目标：${t.goal}\n实现：${t.method}\n验收：${t.acceptance}\n依赖：${t.dependencies.join('、') || '无'}`).join('\n\n')}\n\n批准此版本后产品经理自主安排群成员、跟进和组织返工；重要方向变更、成果集成提交和最终验收分别确认。`, { plan });
+      p.status = 'awaiting_start'; await this.save();
+    } catch (error) { this.message(p, '产品经理', `规划未生效：${error.message}`); await this.save(); throw error; }
+    finally { this.active.delete(p.id); }
+  }
+  activatePlan(p, a) {
+    const tasks = validatePlan(a.plan, this.members(p)), ids = new Map(tasks.map(t => [t.key, id()]));
+    // Preserve previous tasks and artifacts. Unfinished work is explicitly superseded by this approved plan.
+    for (const t of p.tasks) if (!t.direct && !['done', 'cancelled'].includes(t.status)) { t.status = 'cancelled'; t.stage = '已由新批准计划替代'; }
+    for (const t of tasks) p.tasks.push({ ...t, id: ids.get(t.key), dependencies: t.dependencies.map(k => ids.get(k)), planId: a.plan.id, managed: true, status: 'pending', stage: '', report: '', history: [], versions: [], rounds: 0 });
+    p.managedPlanId = a.plan.id;
+    p.decisions.push({ id: id(), planId: a.plan.id, text: a.body, at: Date.now() });
+    for (const other of p.approvals) if (other.id !== a.id && ['pending', 'deferred'].includes(other.status)) other.status = 'superseded';
+    delete p.reviewedHash;
+    this.message(p, '产品经理', `计划已批准，已建立 ${tasks.length} 项任务。将按依赖选择群成员执行，并持续汇报调度与进度。`);
+  }
+  async dispatch(p, ready, signal) {
+    const tasks = p.tasks.filter(t => t.planId === p.managedPlanId);
+    const output = await this.managerCall(p, `你是产品经理，在已批准计划内决定下一项工作和负责人，不扩展范围。\n批准范围：${p.decisions.find(d => d.planId === p.managedPlanId)?.text}\n任务及最新成果：${JSON.stringify(tasks.map(t => ({ id: t.id, name: t.name, role: t.role, status: t.status, report: t.report, rounds: t.rounds })))}\n当前可派发：${JSON.stringify(ready.map(t => ({ id: t.id, name: t.name, role: t.role, employeeId: t.employeeId })))}\n群成员：${JSON.stringify(this.members(p).map(e => ({ id: e.id, name: e.name, role: e.role, instructions: e.instructions, busy: this.store.activity.has(e.id) })))}\n输出 JSON {"kind":"dispatch","taskId":"可派发任务ID","employeeId":"同角色群成员ID","reason":"调度理由和当前进度"}；需用户决定时输出 {"kind":"decision","text":"问题、证据与建议"}。只能选择已批准的可派发任务；本版串行执行，不声称并行已启动。仅输出完整 JSON。`, signal);
+    const choice = parseProposal(output);
+    if (choice.kind === 'decision' && typeof choice.text === 'string') { this.approval(p, 'change', '产品经理请求协调决定', choice.text); p.status = 'awaiting_decision'; await this.save(); return null; }
+    const t = ready.find(t => t.id === choice.taskId), e = this.members(p).find(e => e.id === choice.employeeId);
+    if (choice.kind !== 'dispatch' || !t || !e || e.role !== t.role || typeof choice.reason !== 'string') throw new Error('产品经理调度结果无效，未派发任务');
+    if (t.role === 'Reviewer' && tasks.some(x => x.role === '执行工程师' && x.employeeId === e.id)) throw new Error('Reviewer 必须独立于执行员工');
+    t.employeeId = e.id; t.employeeName = e.name;
+    this.message(p, '产品经理', `指派 ${e.name}：${t.name}\n${choice.reason}`, 'task', t.id); await this.save(); return t;
+  }
+  async coordinateReview(p, review, signal) {
+    if (review.rounds >= p.taskLimits.reviewRounds) {
+      review.status = 'blocked'; p.status = 'awaiting_decision';
+      this.approval(p, 'change', 'Review 返工达到上限', review.report, { taskId: review.id }); await this.save(); return;
+    }
+    const ancestors = new Set();
+    const collect = t => { for (const dep of t.dependencies) if (!ancestors.has(dep)) { ancestors.add(dep); collect(p.tasks.find(x => x.id === dep)); } }; collect(review);
+    const candidates = p.tasks.filter(t => ancestors.has(t.id) && t.role === '执行工程师' && t.planId === p.managedPlanId);
+    const output = await this.managerCall(p, `独立 Review 要求修改，由你协调批准范围内的返工。\nReview：${review.report}\n可返工实现任务：${JSON.stringify(candidates.map(t => ({ id: t.id, name: t.name, method: t.method, report: t.report })))}\n仅输出 JSON {"kind":"rework","taskId":"上述任务ID","reason":"具体修复要求与复查标准"}，若需重要方向变化输出 {"kind":"decision","text":"证据、建议、影响"}。不执行文件和命令。`, signal);
+    const choice = parseProposal(output);
+    if (choice.kind === 'decision' && typeof choice.text === 'string') { review.status = 'blocked'; p.status = 'awaiting_decision'; this.approval(p, 'change', 'Review 返工方案需要确认', choice.text, { taskId: review.id }); await this.save(); return; }
+    const target = candidates.find(t => t.id === choice.taskId);
+    if (choice.kind !== 'rework' || !target || typeof choice.reason !== 'string' || !choice.reason.trim()) throw new Error('产品经理返工安排无效，未重跑任务');
+    const affected = new Set([target.id]); let changed = true;
+    while (changed) { changed = false; for (const t of p.tasks) if (t.planId === p.managedPlanId && !affected.has(t.id) && t.dependencies.some(d => affected.has(d))) { affected.add(t.id); changed = true; } }
+    for (const t of p.tasks) if (affected.has(t.id)) { t.status = 'pending'; t.stage = '产品经理安排返工'; }
+    review.rounds++; target.rounds++; target.method += '\nReview 返工：' + this.store.redact(choice.reason);
+    delete p.reviewedHash;
+    this.message(p, '产品经理', `独立 Review 要求修改，安排 ${target.employeeName} 返工：${target.name}\n${choice.reason}\n修复后重新独立 Review。`, 'task', target.id); await this.save();
+  }
   async decide(pid, aid, action, note = '') {
     const p = this.project(pid), a = p.approvals.find(a => a.id === aid);
     if (this.directActive.has(pid)) throw new Error('直接工作仍在进行，请等待完成后处理审批');
     if (!a || !['pending', 'deferred'].includes(a.status)) throw new Error('该审批当前不能操作');
     if (!['approve', 'reject', 'supplement', 'defer'].includes(action)) throw new Error('未知审批动作');
-    if (action === 'approve' && ['start', 'change', 'continue', 'review', 'stage'].includes(a.kind)) {
+    if (action === 'approve' && ['plan', 'start', 'change', 'continue', 'review', 'stage'].includes(a.kind)) {
       for (let i = 0; this.active.has(pid) && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
       if (this.active.has(pid)) throw new Error('前一次执行尚未停止，请稍后确认');
     }
+    if (action === 'approve' && a.kind === 'plan') validatePlan(a.plan, this.members(p));
     if (action === 'approve' && ['stage', 'review'].includes(a.kind)) {
       const task = p.tasks.find(t => t.id === a.taskId);
       if (!task || task.versionId !== a.versionId || task.status !== 'review') throw new Error('成果版本或任务状态已变化，请重新准备审批');
@@ -261,11 +338,12 @@ export class Engine {
       if (action === 'supplement' || action === 'reject') { p.status = 'paused'; this.message(p, '产品经理', '已记录意见。请更新任务方案或补充材料，再生成新的审批；旧决定不会用于新方案。'); }
       await this.save(); return;
     }
-    if (a.kind === 'start' || a.kind === 'change' || a.kind === 'continue') {
-      if (a.kind === 'start' && p.mode === 'code' && !p.git) {
+    if (a.kind === 'plan' || a.kind === 'start' || a.kind === 'change' || a.kind === 'continue') {
+      if (['plan', 'start'].includes(a.kind) && p.mode === 'code' && !p.git) {
         try { p.git = await prepareWorkspace(p, this.store.dir); }
         catch (e) { a.status = 'failed'; a.result = this.store.redact(e.message); p.status = 'blocked'; await this.save(); throw e; }
       }
+      if (a.kind === 'plan') this.activatePlan(p, a);
       if (a.kind === 'change') {
         p.decisions.push({ id: id(), text: a.body, at: Date.now() });
         for (const t of p.tasks) if (t.status === 'blocked') t.status = 'pending';
@@ -304,9 +382,12 @@ export class Engine {
     this.active.set(pid, controller);
     try {
       while (p.status === 'running' && !controller.signal.aborted) {
-        const t = p.tasks.find(t => !t.direct && t.status === 'pending' && t.dependencies.every(dep => p.tasks.find(x => x.id === dep)?.status === 'done'));
+        const workflowTasks = p.managedPlanId ? p.tasks.filter(t => t.planId === p.managedPlanId) : p.tasks.filter(t => !t.direct);
+        const ready = workflowTasks.filter(t => t.status === 'pending' && t.dependencies.every(dep => p.tasks.find(x => x.id === dep)?.status === 'done'));
+        const t = p.managedPlanId && ready.length ? await this.dispatch(p, ready, controller.signal) : ready[0];
+        if (controller.signal.aborted || p.status !== 'running') break;
         if (!t) {
-          if (p.tasks.every(t => t.status === 'done')) {
+          if (workflowTasks.every(t => t.status === 'done')) {
             p.status = p.mode === 'code' ? 'awaiting_submission' : 'awaiting_acceptance';
             if (p.mode === 'code') this.message(p, '交付负责人', '成果已准备。请核查后点击“准备提交审批”，固定差异版本供你审批。');
             else this.acceptance(p);
@@ -334,7 +415,7 @@ export class Engine {
           const upstream = p.tasks.filter(x => t.dependencies.includes(x.id)).map(x => `${x.name}\n${x.report}`).join('\n');
           const prompt = `项目：${p.name}\n目标：${p.goal}\n角色：${e.role}，${e.name}\n规范：${e.instructions}\n任务：${t.name}\n实现方式：${t.method}\n生效决定：${p.decisions.map(d => d.text).join('\n')}\n项目知识：${p.knowledge.map(k => k.text).join('\n')}\n员工经验：${e.knowledge.map(k => k.text).join('\n')}\n上游交接：${upstream}\n重要：不得 commit、merge、push、部署或修改主目录；代码模式只能在给定工作区修改文件。重要方案变更输出 REQUEST_DECISION，并说明建议与影响；不要继续扩大范围。Reviewer 最后一行输出 REVIEW_PASS 或 REVIEW_CHANGES 或 REVIEW_BLOCKED，附可核实证据。报告包含方法、依据、进度、验证、问题、下一步。API 提供 read／bash／edit／write 和辅助目录浏览。执行工程师可读写并执行 Bash，Reviewer 与交付负责人可运行验证命令但不得修改源码；产品经理和架构师仅读取。必须实际执行测试后根据退出码与输出汇报。`;
           if (connection.type !== 'api') p.usage.calls++;
-          output = await this.invoke(e, connection, prompt, {
+          output = await this.invoke(e, connection, prompt + `\n本任务具体目标：${t.goal}\n验收标准：${t.acceptance ?? '见已批准方案'}\n${t.managed ? '本任务已由用户批准计划、产品经理派发，按方案直接执行并实际交付，不要仅给建议或再次要求常规开工确认。' : ''}`, {
             projectId: p.id, taskId: t.id, kind: 'task',
             cwd: p.git?.workspace ?? p.directory, signal: controller.signal,
             localFiles: connection.type === 'api', writable: t.role === '执行工程师', commands: ['执行工程师', 'Reviewer', '交付负责人'].includes(t.role),
@@ -352,7 +433,7 @@ export class Engine {
           // The user edits or requeues the blocked task after reviewing the suggestion.
           await this.save(); break;
         }
-        if (['产品经理', '架构师'].includes(t.role)) {
+        if (!t.managed && ['产品经理', '架构师'].includes(t.role)) {
           t.status = 'review'; p.status = 'awaiting_decision';
           this.approval(p, 'stage', `${t.role === '产品经理' ? '详细需求与验收标准' : '架构与实现方案'}待确认`, `${version.text}\n确认本版本后才推进下一阶段。`, { taskId: t.id, versionId: t.versionId });
           await this.save(); break;
@@ -361,12 +442,22 @@ export class Engine {
           if (p.git) {
             const reviewEnd = (await snapshot(p)).hash;
             if (reviewStart !== reviewEnd) throw new Error('Review 期间成果发生变化，需要重新 Review');
-            p.reviewedHash = reviewEnd;
+            if (!t.managed || /(?:^|\n)REVIEW_PASS\s*$/.test(output)) p.reviewedHash = reviewEnd;
           }
+          if (t.managed) {
+            if (/(?:^|\n)REVIEW_CHANGES\s*$/.test(output)) { await this.coordinateReview(p, t, controller.signal); continue; }
+            if (!/(?:^|\n)REVIEW_PASS\s*$/.test(output)) {
+              t.status = 'blocked'; p.status = 'awaiting_decision';
+              this.approval(p, 'change', '独立 Review 被阻塞或结论不明确', version.text, { taskId: t.id }); await this.save(); break;
+            }
+            t.stage = 'Reviewer 报告通过；具体版本待提交审批';
+            this.message(p, e.name, '独立 Reviewer 报告通过，继续交付准备。Review 报告和验证记录保留供用户核查。', 'task', t.id);
+          } else {
           t.status = 'review'; p.status = 'awaiting_review';
           this.approval(p, 'review', '请核查独立 Review 结论', `${version.text}\n用户核查后可批准继续；存在问题时使用返工。`, { taskId: t.id, versionId: t.versionId });
           // MVP requires human validation of reviewer output, never trusts a model token as proof.
           await this.save(); break;
+          }
         }
         t.status = 'done'; this.message(p, e.name, `${t.name} 阶段成果已生成，可在任务卡片查看。`, 'task', t.id);
         await this.save();
@@ -386,7 +477,7 @@ export class Engine {
     if (this.active.has(p.id)) throw new Error('停止尚未完成，请稍后再继续');
     if (!['paused', 'blocked'].includes(p.status)) throw new Error('当前项目不能直接恢复');
     if (p.tasks.some(t => !this.store.state.employees.some(e => e.id === t.employeeId) && !['done', 'cancelled'].includes(t.status))) throw new Error('请先为负责人已删除的任务分配员工');
-    if (!p.approvals.some(a => a.kind === 'start' && a.status === 'approved')) {
+    if (!p.approvals.some(a => ['start', 'plan'].includes(a.kind) && a.status === 'approved')) {
       this.approval(p, 'start', '更新后的项目启动计划待确认', `目标：${p.goal}\n团队：${p.employeeIds.map(id => this.store.state.employees.find(e => e.id === id)?.name).filter(Boolean).join('、')}\n任务与实现方式：\n${p.tasks.map(t => `${t.name}：${t.method}`).join('\n')}\n批准后按更新后的负责人执行；成果版本与提交仍分别审批。`);
       for (const t of p.tasks) if (t.status === 'blocked') t.status = 'pending';
       p.status = 'awaiting_start'; await this.save(); return;
@@ -421,7 +512,8 @@ export class Engine {
     p.status = 'paused'; this.message(p, '产品经理', `返工：${t.name}\n${note}\n下游任务重新检查，旧审批失效。${t.rounds >= p.taskLimits.reviewRounds ? '已达到返工上限，继续前需审批。' : ''}`); await this.save();
   }
   async prepareSubmission(p) {
-    if (this.active.has(p.id) || this.directActive.has(p.id) || !p.tasks.every(t => t.status === 'done' || t.direct && t.status === 'cancelled') || p.mode !== 'code') throw new Error('需完成全部任务与 Review，且为代码模式');
+    if (this.active.has(p.id) || this.directActive.has(p.id) || !p.tasks.every(t => ['done', 'cancelled'].includes(t.status)) || p.mode !== 'code') throw new Error('需完成全部任务与 Review，且为代码模式');
+    if (p.managedPlanId && !p.reviewedHash) throw new Error('缺少当前成果的独立 Review 版本，请重新 Review');
     const snap = await snapshot(p);
     if (p.reviewedHash && p.reviewedHash !== snap.hash) throw new Error('文件已偏离独立 Review 版本，请重新 Review');
     if (!snap.status.trim()) throw new Error('工作区没有代码改动，不能准备代码提交。请查看文本成果或使用方案模式。');

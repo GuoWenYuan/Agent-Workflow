@@ -80,7 +80,14 @@ const server = http.createServer(async (req, res) => {
       } else if (path === '/api/presets') {
         if (!String(data.name ?? '').trim() || !Array.isArray(data.employeeIds)) throw new Error('预设格式错误');
         store.state.presets.push({ id: id(), name: String(data.name), employeeIds: data.employeeIds });
-      } else if (path === '/api/projects') { const p = engine.createProject(data); engine.buildPlan(p); result = { id: p.id }; }
+      } else if (path === '/api/projects') {
+        const p = engine.createProject(data); engine.buildPlan(p); result = { id: p.id };
+        const manager = engine.employee(p, '产品经理');
+        if (store.state.connections.some(c => c.id === manager.connectionId && c.tested)) {
+          try { await engine.managerMessage(p, p.goal); }
+          catch { engine.message(p, '产品经理', '自动规划未成功，当前模板不是模型计划。请检查接入后，在群内发送需求重新规划。'); }
+        } else engine.message(p, '产品经理', '请先配置并测试产品经理接入，再在群内发送需求生成可确认的任务计划。');
+      }
       else if (path === '/api/approve') await engine.decide(data.projectId, data.approvalId, data.action, data.note);
       else if (path === '/api/project/action') {
         const p = engine.project(data.projectId);
@@ -123,9 +130,7 @@ const server = http.createServer(async (req, res) => {
         if (mentioned && e.role !== '产品经理') {
           await engine.directWork(p, e, text);
         } else {
-        engine.message(p, e.name, '已收到。普通聊天只生成回复；新增正式工作和方向变更请通过任务调整／方向调整纳入计划。'); await engine.save();
-        const output = await engine.invoke(e, c, `项目目标：${p.goal}\n角色：${e.role}\n生效决定：${JSON.stringify(p.decisions)}\n任务摘要：${JSON.stringify(p.tasks.map(t => ({ name: t.name, status: t.status })))}\n用户：${text}\n只回复建议和实现方式，不执行文件修改、命令、提交。`, { projectId: p.id, cwd: p.git?.workspace ?? p.directory, timeoutMs: 120000 });
-        engine.message(p, e.name, output, 'reply'); p.usage.calls++;
+          await engine.managerMessage(p, text.replace(/^@\S+\s+/, ''));
         }
       } else if (path === '/api/task') {
         const p = engine.project(data.projectId); if (engine.active.has(p.id)) throw new Error('先暂停并等待执行停止，再修改任务');
