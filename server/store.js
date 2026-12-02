@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { recoverStartupApproval } from './startup-recovery.js';
 
 export const id = () => randomUUID();
 export const roles = ['产品经理', '架构师', '执行工程师', 'Reviewer', '交付负责人'];
@@ -27,6 +28,7 @@ export class Store {
       record.status = 'interrupted'; record.finishedAt = Date.now();
     }
     for (const p of this.state.projects) {
+      if (recoverStartupApproval(p)) p.messages.push({ id: id(), actor: '系统', type: 'event', text: '已核对并恢复原具体计划的批准记录。此前失败发生在工作区准备，任务尚未派发；空启动审批已失效。点击继续执行将核查现有工作区，保留旧成果，并等待工作区核查确认。', at: Date.now() });
       for (const t of p.tasks) for (const o of t.fileOperations ?? []) for (const run of o.shellRuns ?? []) if (run.status === 'running') { run.status = 'interrupted'; run.finishedAt = Date.now(); }
       for (const t of p.tasks) if (t.direct && t.status === 'running') { t.status = 'blocked'; t.stage = '程序中断，可继续当前任务；先核对已保存改动'; }
       if (p.status === 'running' || p.status === 'planning') {

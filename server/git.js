@@ -1,21 +1,48 @@
-import { readFile, mkdir } from 'node:fs/promises';
+import { readFile, mkdir, realpath } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { runCommand } from './providers.js';
 
+const samePath = async (a, b) => {
+  const canonical = async value => { try { return await realpath(value); } catch { return resolve(value); } };
+  const [left, right] = await Promise.all([canonical(a), canonical(b)]);
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+};
 export const git = (cwd, args) => runCommand(process.env.WORKFLOW_GIT || 'git', args, { cwd, timeoutMs: 30000 });
 export async function prepareWorkspace(project, dataDir) {
   const source = resolve(project.directory);
-  await git(source, ['rev-parse', '--show-toplevel']);
-  const status = await git(source, ['status', '--porcelain']);
-  if (status.trim()) throw new Error('项目仓库有未提交改动。请先处理，本工作台不会覆盖。');
+  const top = (await git(source, ['rev-parse', '--show-toplevel'])).trim();
+  if (!await samePath(top, source)) throw new Error('项目目录必须是 Git 仓库根目录');
   const branch = (await git(source, ['branch', '--show-current'])).trim();
   if (!branch) throw new Error('项目仓库必须位于一个分支上');
-  const base = (await git(source, ['rev-parse', 'HEAD'])).trim();
-  const root = join(dataDir, 'workspaces'); await mkdir(root, { recursive: true });
-  const workspace = join(root, project.id);
-  await git(source, ['worktree', 'add', '-b', `workflow/${project.id}`, workspace, base]);
-  return { source, workspace, base, branch };
+  const sourceHead = (await git(source, ['rev-parse', 'HEAD'])).trim();
+  const root = join(dataDir, 'workspaces');
+  const workspace = project.git?.workspace ?? join(root, project.id);
+  const expectedBranch = project.git?.workspaceBranch ?? 'workflow/' + project.id;
+  const entries = (await git(source, ['worktree', 'list', '--porcelain', '-z'])).split('\0\0').filter(Boolean).map(record => Object.fromEntries(record.split('\0').filter(Boolean).map(line => { const at = line.indexOf(' '); return at < 0 ? [line, true] : [line.slice(0, at), line.slice(at + 1)]; })));
+  let existing;
+  for (const entry of entries) if (entry.worktree && await samePath(entry.worktree, workspace)) { existing = entry; break; }
+  if (existing) {
+    if (existing.prunable || existing.locked || existing.branch !== 'refs/heads/' + expectedBranch) throw new Error('已有工作区状态或分支不匹配，请核查；原文件保留');
+    const actualTop = (await git(workspace, ['rev-parse', '--show-toplevel'])).trim();
+    const common = (await git(source, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+    const workspaceCommon = (await git(workspace, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+    if (!await samePath(actualTop, workspace) || !await samePath(common, workspaceCommon)) throw new Error('已有工作区不属于当前仓库，请核查');
+    if (project.git?.source && !await samePath(project.git.source, source)) throw new Error('工作区绑定的项目目录已变化，请核查');
+    if (project.git?.branch && project.git.branch !== branch) throw new Error('目标分支已变化，请核查后重新确认');
+    const base = project.git?.base ?? (await git(workspace, ['rev-parse', 'HEAD'])).trim();
+    if ((await git(workspace, ['rev-parse', 'HEAD'])).trim() !== base) throw new Error('已有工作区提交已变化，请核查；不会自动重置');
+    return { ...project.git, source, workspace, base, branch: project.git?.branch ?? branch, workspaceBranch: expectedBranch, recovered: true, sourceHead, sourceAdvanced: sourceHead !== base };
+  }
+  if (project.git) throw new Error('已记录的工作区不存在，请核查；不会自动重建或丢弃原成果');
+  const status = await git(source, ['status', '--porcelain']);
+  if (status.trim()) throw new Error('项目仓库有未提交改动。请先处理，本工作台不会覆盖。');
+  if (entries.some(entry => entry.branch === 'refs/heads/' + expectedBranch)) throw new Error('项目分支已绑定其他工作区，请核查实际目录');
+  await mkdir(root, { recursive: true });
+  // A retained branch without a registered checkout must be checked manually.
+  try { await git(source, ['show-ref', '--verify', 'refs/heads/' + expectedBranch]); }
+  catch { await git(source, ['worktree', 'add', '-b', expectedBranch, workspace, sourceHead]); return { source, workspace, base: sourceHead, branch, workspaceBranch: expectedBranch }; }
+  throw new Error('项目分支仍存在但工作区关联缺失，请核查；不会删除分支或覆盖目录');
 }
 
 export async function snapshot(project) {

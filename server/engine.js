@@ -217,8 +217,9 @@ export class Engine {
   }
   async clearProject(projectId, confirmed) {
     const p = this.project(projectId); this.assertRecordDeletion(p, confirmed);
-    const keep = new Set(['id', 'name', 'directory', 'goal', 'employeeIds', 'createdAt', 'limits', 'taskLimits', 'mode', 'presetId']);
+    const keep = new Set(['id', 'name', 'directory', 'goal', 'employeeIds', 'createdAt', 'limits', 'taskLimits', 'mode', 'presetId', 'git']);
     for (const key of Object.keys(p)) if (!keep.has(key)) delete p[key];
+    if (p.git) p.workspaceNeedsVerification = true;
     Object.assign(p, { status: 'draft', tasks: [], messages: [], approvals: [], decisions: [], knowledge: [], artifacts: [], usage: { calls: 0, executionMs: 0 } });
     this.store.state.modelUsage = (this.store.state.modelUsage ?? []).filter(r => r.projectId !== p.id);
     await this.save();
@@ -354,7 +355,7 @@ export class Engine {
     publish(p, this.store, null, 'plan_activated', { planId: a.plan.id, tasks: tasks.map(t => ({ key: t.key, employeeId: t.employeeId, dependencies: t.dependencies })) });
     p.decisions.push({ id: id(), planId: a.plan.id, text: a.body, at: Date.now() });
     for (const other of p.approvals) if (other.id !== a.id && ['pending', 'deferred'].includes(other.status)) other.status = 'superseded';
-    delete p.reviewedHash;
+    delete p.reviewedHash; delete p.workspaceVerification;
     this.message(p, '产品经理', `计划已批准，已建立 ${tasks.length} 项任务。按批准的任务顺序和前置等待执行，负责人逐项交接，产品经理记录实际进度。`);
   }
   async dispatch(p, ready, signal) {
@@ -411,6 +412,36 @@ export class Engine {
     delete p.reviewedHash;
     this.message(p, '产品经理', `独立 Review 要求修改，安排 ${target.employeeName} 返工：${target.name}\n${choice.reason}\n修复后重新独立 Review。`, 'task', target.id); await this.save();
   }
+  async startApproved(p, a) {
+    if (a.kind === 'plan') validatePlan(a.plan, this.members(p));
+    if (a.kind === 'start' && !p.tasks.some(t => !t.direct && t.status !== 'cancelled')) throw new Error('启动计划没有任务，请重新生成具体计划；不会执行空计划');
+    if (this.active.has(p.id)) throw new Error('启动准备仍在进行，请等待完成');
+    const controller = new AbortController(); this.active.set(p.id, controller);
+    a.execution = { status: 'preparing', at: Date.now() }; p.status = 'blocked';
+    try { await this.save();
+      if (p.mode === 'code') p.git = await prepareWorkspace(p, this.store.dir);
+      controller.signal.throwIfAborted();
+      if (a.kind === 'plan' && p.managedPlanId !== a.plan.id) this.activatePlan(p, a);
+      if (p.git?.recovered || p.workspaceNeedsVerification) {
+        const current = await snapshot(p);
+        controller.signal.throwIfAborted();
+        if (!p.workspaceVerification || p.workspaceVerification.hash !== current.hash || p.workspaceVerification.sourceHead !== p.git.sourceHead) {
+          a.execution = { status: 'awaiting_verification', at: Date.now() };
+          for (const other of p.approvals) if (other.startupApprovalId === a.id && ['pending', 'deferred'].includes(other.status)) other.status = 'superseded';
+          this.approval(p, 'continue', '已有工作区的核查计划待确认', '已有工作区和未提交成果已保留。批准后负责人先核对现有代码、已有改动和当前需求，再执行剩余工作并重新独立 Review。工作区基线：' + p.git.base + '；目标当前版本：' + p.git.sourceHead + (p.git.sourceAdvanced ? '。目标版本已推进，正式集成前还须核对版本差异；不会自动覆盖旧成果。' : '。') + '\n现有改动：\n' + current.status, { startupApprovalId: a.id, snapshot: current, sourceHead: p.git.sourceHead });
+          p.status = 'awaiting_start'; await this.save(); return;
+        }
+      }
+      a.execution = { status: 'started', at: Date.now() }; delete a.result;
+      if (p.planningRequest && a.kind === 'plan') p.planningRequest.status = 'activated';
+      p.status = 'running'; await this.save(); this.active.delete(p.id); this.run(p.id).catch(e => this.fail(p, e));
+    } catch (error) {
+      a.execution = { status: 'failed', error: this.store.redact(error.message), at: Date.now() };
+      a.result = '计划已批准，启动执行失败：' + a.execution.error; if (!['paused', 'cancelled'].includes(p.status)) p.status = 'blocked';
+      this.message(p, '系统', a.result + '\n解决原因后点击“继续执行”，接续此批准版本；无需重复批准原计划。');
+      await this.save(); throw error;
+    } finally { if (this.active.get(p.id) === controller) this.active.delete(p.id); }
+  }
   async decide(pid, aid, action, note = '') {
     const p = this.project(pid), a = p.approvals.find(a => a.id === aid);
     if (this.directActive.has(pid)) throw new Error('直接工作仍在进行，请等待完成后处理审批');
@@ -421,9 +452,21 @@ export class Engine {
       if (this.active.has(pid)) throw new Error('前一次执行尚未停止，请稍后确认');
     }
     if (action === 'approve' && a.kind === 'plan') validatePlan(a.plan, this.members(p));
+    if (action === 'approve' && a.kind === 'start' && !p.tasks.some(t => !t.direct && t.status !== 'cancelled')) throw new Error('启动计划没有任务，请重新生成具体计划；不会执行空计划');
     if (action === 'approve' && ['stage', 'review'].includes(a.kind)) {
       const task = p.tasks.find(t => t.id === a.taskId);
       if (!task || task.versionId !== a.versionId || task.status !== 'review') throw new Error('成果版本或任务状态已变化，请重新准备审批');
+    }
+    if (action === 'approve' && a.startupApprovalId) {
+      try {
+        const startup = p.approvals.find(x => x.id === a.startupApprovalId && x.status === 'approved');
+        if (!startup) throw new Error('原计划授权已失效，请重新确认具体计划');
+        p.git = await prepareWorkspace(p, this.store.dir);
+        const current = await snapshot(p);
+        if (current.hash !== a.snapshot.hash || p.git.sourceHead !== a.sourceHead) throw new Error('工作区或目标版本已变化，核查审批已失效；请继续生成新的核查材料');
+      } catch (error) {
+        a.status = 'superseded'; a.result = this.store.redact(error.message); p.status = 'blocked'; await this.save(); throw error;
+      }
     }
     a.note = this.store.redact(note); a.decidedAt = Date.now();
     a.status = { approve: 'approved', reject: 'rejected', supplement: 'needs_info', defer: 'deferred' }[action];
@@ -433,11 +476,21 @@ export class Engine {
       await this.save(); return;
     }
     if (a.kind === 'plan' || a.kind === 'start' || a.kind === 'change' || a.kind === 'continue') {
-      if (['plan', 'start'].includes(a.kind) && p.mode === 'code' && !p.git) {
-        try { p.git = await prepareWorkspace(p, this.store.dir); }
-        catch (e) { a.status = 'failed'; a.result = this.store.redact(e.message); p.status = 'blocked'; await this.save(); throw e; }
+      if (['plan', 'start'].includes(a.kind)) return this.startApproved(p, a);
+      if (a.startupApprovalId) {
+        const startup = p.approvals.find(x => x.id === a.startupApprovalId && x.status === 'approved');
+        if (!startup) throw new Error('原计划授权已失效，请重新确认具体计划');
+        p.git = await prepareWorkspace(p, this.store.dir);
+        const current = await snapshot(p);
+        if (current.hash !== a.snapshot.hash || p.git.sourceHead !== a.sourceHead) {
+          a.status = 'superseded'; p.status = 'blocked'; await this.save();
+          throw new Error('工作区或目标版本已变化，核查审批已失效；请继续生成新的核查材料');
+        }
+        p.workspaceVerification = { hash: current.hash, sourceHead: a.sourceHead, approvalId: a.id };
+        for (const t of p.tasks) if (!t.direct && t.status === 'pending') t.resumeContext = this.recoveryContext(t) + '\n已有工作区核查：先读取现有代码与未提交成果，核对当前需求。工作区基线 ' + p.git.base + '，目标版本 ' + p.git.sourceHead + '。不要把旧成果视为已完成或已 Review；本次重新核查。';
+        delete p.workspaceNeedsVerification;
+        return this.startApproved(p, startup);
       }
-      if (a.kind === 'plan') this.activatePlan(p, a);
       if (a.kind === 'change') {
         p.decisions.push({ id: id(), text: a.body, scope: 'project', at: Date.now() });
         for (const t of p.tasks) if (t.status === 'blocked') t.status = 'pending';
@@ -679,11 +732,18 @@ export class Engine {
       if (!task) throw new Error('该员工没有可继续的失败任务');
       p.resumeTaskId = task.id;
     }
+    if (p.approvals.some(a => a.startupApprovalId && ['pending', 'deferred'].includes(a.status))) throw new Error('已有工作区核查计划待确认，请先处理对应审批');
     if (!['paused', 'blocked'].includes(p.status)) throw new Error('当前项目不能直接恢复');
     if (p.approvals.some(a => ['pending', 'deferred'].includes(a.status) && !['continue', 'memory', 'start'].includes(a.kind))) throw new Error('有方案、Review、提交或验收待确认，请先处理对应审批');
+    const startup = p.approvals.slice().reverse().find(a => ['plan', 'start'].includes(a.kind) && a.status === 'approved' && ['failed', 'preparing', 'awaiting_verification'].includes(a.execution?.status));
+    if (startup) return this.startApproved(p, startup);
     if (p.planningRequest && ['failed', 'stopped', 'running'].includes(p.planningRequest.status)) return this.managerMessage(p, p.planningRequest.text);
     if (p.tasks.some(t => !this.store.state.employees.some(e => e.id === t.employeeId) && !['done', 'cancelled'].includes(t.status))) throw new Error('请先为负责人已删除的任务分配员工');
     if (!p.approvals.some(a => ['start', 'plan'].includes(a.kind) && a.status === 'approved')) {
+      if (!p.tasks.some(t => !t.direct && !['done', 'cancelled'].includes(t.status))) {
+        if (p.planningRequest?.text) return this.managerMessage(p, p.planningRequest.text);
+        throw new Error('没有可恢复的具体任务计划，请发送需求生成计划');
+      }
       this.approval(p, 'start', '更新后的项目启动计划待确认', `目标：${p.goal}\n团队：${p.employeeIds.map(id => this.store.state.employees.find(e => e.id === id)?.name).filter(Boolean).join('、')}\n任务与实现方式：\n${p.tasks.map(t => `${t.name}：${t.method}`).join('\n')}\n批准后按更新后的负责人执行；成果版本与提交仍分别审批。`);
       for (const t of p.tasks) if (t.status === 'blocked') t.status = 'pending';
       p.status = 'awaiting_start'; await this.save(); return;
