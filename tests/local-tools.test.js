@@ -97,7 +97,7 @@ test('all API protocols directly work without startup approval, account each rou
       const usingTool = requests % 2 === 1;
       let result;
       if (protocol === 'openai') {
-        assert.equal(body.stream, false); assert(body.tools.some(t => t.function.name === 'write'));
+        assert.equal(body.stream, true); assert(body.tools.some(t => t.function.name === 'write'));
         if (!usingTool) assert(body.messages.some(m => m.role === 'tool' && m.content.includes('已写入')));
         result = { choices: [{ message: usingTool ? { content: '', reasoning_content: 'plan', tool_calls: [{ id: 'call', type: 'function', function: { name: 'write', arguments: JSON.stringify(args) } }] } : { content: text }, finish_reason: usingTool ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } };
       } else if (protocol === 'responses') {
@@ -107,7 +107,7 @@ test('all API protocols directly work without startup approval, account each rou
         assert(body.tools.some(t => t.name === 'write' && t.input_schema)); if (!usingTool) assert(body.messages.at(-1).content.some(c => c.type === 'tool_result'));
         result = { content: usingTool ? [{ type: 'tool_use', id: 'call', name: 'write', input: args }] : [{ type: 'text', text }], stop_reason: usingTool ? 'tool_use' : 'end_turn', usage: { input_tokens: 10, output_tokens: 2 } };
       } else {
-        assert.match(req.url, /generateContent/); if (!usingTool) assert(body.contents.at(-1).parts.some(p => p.functionResponse));
+        assert.match(req.url, /streamGenerateContent\?alt=sse/); if (!usingTool) assert(body.contents.at(-1).parts.some(p => p.functionResponse));
         result = { candidates: [{ content: { parts: usingTool ? [{ functionCall: { name: 'write', args }, thoughtSignature: 'opaque-signature' }] : [{ text }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 } };
       }
       res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result));

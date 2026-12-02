@@ -7,7 +7,7 @@ for (const protocol of ['openai', 'responses', 'anthropic', 'gemini']) {
   test(`${protocol} continues past 24 rounds and 32 calls in a round`, async () => {
     let requests = 0, executions = 0;
     const result = await runApiTools({ protocol, model: 'mock' }, 'read files', {
-      cwd: '.', tools: { definitions, execute: async () => { executions++; return 'file contents'; } }
+      cwd: '.', tools: { definitions, execute: async () => { executions++; return 'file contents ' + executions; } }
     }, async () => {
       requests++;
       const calls = requests <= 30 ? Array.from({ length: requests === 1 ? 40 : 1 }, (_, i) => ({ id: `call-${requests}-${i}`, name: 'read', arguments: '{}' })) : [];
@@ -24,7 +24,7 @@ test('an ongoing loop stops on cancellation without executing further tools', as
   const controller = new AbortController(); let executions = 0, requests = 0;
   await assert.rejects(runApiTools({ protocol: 'openai', model: 'mock' }, 'read files', {
     cwd: '.', signal: controller.signal,
-    tools: { definitions, execute: async () => { if (++executions === 30) controller.abort(); return 'file contents'; } }
+    tools: { definitions, execute: async () => { if (++executions === 30) controller.abort(); return 'file contents ' + executions; } }
   }, async () => {
     requests++;
     return { choices: [{ message: { tool_calls: [{ id: 'call', function: { name: 'read', arguments: '{}' } }] } }] };

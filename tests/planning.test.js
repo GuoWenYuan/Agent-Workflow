@@ -7,14 +7,14 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { Store } from '../server/store.js';
 import { Engine } from '../server/engine.js';
-import { validatePlan, isPlanConfirmation } from '../server/planning.js';
+import { validatePlan, isPlanConfirmation, isResumeRequest } from '../server/planning.js';
 import { git } from '../server/git.js';
 
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'workflow-planning-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const cwd = join(dir, 'project'); await mkdir(cwd);
   const store = await new Store(join(dir, 'runtime')).init(), engine = new Engine(store);
+  t.after(async () => { await settled(engine); await store.tail; await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); });
   store.state.connections.push({ id: 'mock', type: 'api', tested: true, model: 'mock', protocol: 'openai' });
   for (const e of store.state.employees) e.connectionId = 'mock';
   const extra = { ...store.state.employees[2], id: 'second-engineer', name: '另一位工程师', knowledge: [] }; store.state.employees.push(extra);
@@ -131,10 +131,13 @@ test('an unrecognized review cannot advance to delivery', async t => {
 
 test('group HTTP route plans from latest context and chat confirmation performs real API file work', async t => {
   const { store, cwd, proposal } = await fixture(t);
-  store.state.projects = []; const prompts = [];
+  store.state.projects = []; const prompts = []; let failDirect = true;
   const model = http.createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     const payload = JSON.parse(raw), prompt = payload.messages.find(m => m.role === 'user').content; prompts.push(prompt);
+    if (prompt.includes('用户直接指令：') && failDirect) {
+      failDirect = false; res.writeHead(429, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { message: '模型额度不足' } }));
+    }
     let content;
     if (prompt.includes('最新用户消息：')) content = JSON.stringify(proposal);
     else if (prompt.includes('当前可派发：')) {
@@ -171,6 +174,14 @@ test('group HTTP route plans from latest context and chat confirmation performs 
   assert.equal(state.projects[0].tasks.filter(t => t.managed && t.status === 'done').length, 3);
   assert.equal(state.projects[0].approvals.filter(a => a.kind === 'plan' && a.status === 'approved').length, 1);
   assert.equal(state.projects[0].usage.calls, 10);
+  const failedResponse = await fetch(base + '/api/message', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-workflow-token': token }, body: JSON.stringify({ projectId: created.id, text: '@陈砚 完成直接任务' }) });
+  assert.equal(failedResponse.status, 400);
+  state = await (await fetch(base + '/api/state')).json();
+  const directTask = state.projects[0].tasks.find(t => t.direct); assert.equal(directTask.status, 'blocked');
+  const resumed = await post('/api/project/action', { projectId: created.id, action: 'resume', taskId: directTask.id });
+  assert.equal(resumed.state.projects[0].tasks.find(t => t.id === directTask.id).status, 'done');
+  assert.equal(resumed.state.projects[0].tasks.filter(t => t.direct).length, 1);
+  assert(prompts.some(prompt => /用户直接指令：@陈砚 完成直接任务/.test(prompt) && /接续当前任务/.test(prompt)));
 });
 
 test('managed code delivery still requires approval of the reviewed exact snapshot before integration', async t => {
@@ -233,4 +244,95 @@ test('format correction is bounded and resume retries saved planning instead of 
   await engine.resume(p);
   assert.equal(p.approvals.at(-1).kind, 'plan'); assert.equal(p.status, 'awaiting_start');
   assert(!p.tasks.some(t => t.managed));
+});
+
+test('continue after provider failure resumes the same persisted task with partial files and completed tasks intact', async t => {
+  const { engine, store, p, cwd } = await fixture(t);
+  await engine.managerMessage(p, '最新任务');
+  const original = engine.invokeProvider; let failed = false;
+  engine.invokeProvider = async (c, prompt, options) => {
+    if (prompt.includes('角色：执行工程师') && !failed) {
+      failed = true;
+      await options.tools.execute('write', { path: 'partial.txt', content: '已完成的第一步' });
+      options.onProgress?.('第一步已写入，下一步需要完成任务文件');
+      throw new Error('模型额度不足');
+    }
+    return original(c, prompt, options);
+  };
+  await engine.managerMessage(p, '确认'); await settled(engine);
+  for (let i = 0; p.status !== 'blocked' && i < 100; i++) await new Promise(r => setTimeout(r, 10));
+  await store.tail;
+  assert.equal(p.status, 'blocked');
+  const task = p.tasks.find(t => t.managed && t.role === '执行工程师'), taskId = task.id;
+  const restored = await new Store(store.dir).init(), resumed = new Engine(restored), project = restored.state.projects.find(x => x.id === p.id);
+  let implementationCalls = 0;
+  resumed.invokeProvider = async (c, prompt, options) => {
+    if (prompt.includes('角色：执行工程师')) {
+      implementationCalls++;
+      assert.equal(options.taskId, taskId); assert.match(prompt, /接续当前任务/); assert.match(prompt, /partial.txt/); assert.match(prompt, /第一步已写入/);
+      assert.equal(await readFile(join(cwd, 'partial.txt'), 'utf8'), '已完成的第一步');
+    }
+    return original(c, prompt, options);
+  };
+  await resumed.managerMessage(project, '继续'); await settled(resumed);
+  assert.equal(project.status, 'awaiting_acceptance'); assert.equal(implementationCalls, 1);
+  assert.equal(project.tasks.find(x => x.id === taskId).status, 'done');
+  assert.equal(project.tasks.filter(t => t.managed).length, 3);
+  assert(!project.approvals.some(a => a.kind === 'continue'));
+  await assert.rejects(resumed.managerMessage(project, '继续'), /不能直接恢复/);
+});
+
+test('direct failure continues the existing task without plan approval or rerunning completed work', async t => {
+  const { engine, p, cwd, store } = await fixture(t);
+  const employee = store.state.employees[2]; let calls = 0;
+  engine.invokeProvider = async (_c, prompt, options) => {
+    calls++;
+    if (calls === 1) { await options.tools.execute('write', { path: 'direct.txt', content: '部分成果' }); throw new Error('连接中断'); }
+    assert.match(prompt, /用户直接指令：完成直接任务/); assert.match(prompt, /接续当前任务/); assert.match(prompt, /direct.txt/);
+    assert.equal(await readFile(join(cwd, 'direct.txt'), 'utf8'), '部分成果');
+    await options.tools.execute('edit', { path: 'direct.txt', oldText: '部分成果', newText: '完整成果' }); return '已核查并完成剩余工作';
+  };
+  await assert.rejects(engine.directWork(p, employee, '完成直接任务'), /连接中断/);
+  const task = p.tasks.find(t => t.direct), count = p.tasks.length;
+  await engine.managerMessage(p, '继续当前任务');
+  assert.equal(p.tasks.length, count); assert.equal(task.status, 'done'); assert.equal(task.fileOperations.length, 2);
+  assert.equal(await readFile(join(cwd, 'direct.txt'), 'utf8'), '完整成果');
+  assert.equal(p.status, 'awaiting_start'); assert.equal(task.rounds, 0);
+});
+
+test('continue preserves approval and budget gates and completed task versions', async t => {
+  const { engine, p } = await fixture(t);
+  await engine.managerMessage(p, '最新任务');
+  p.status = 'blocked';
+  await assert.rejects(engine.managerMessage(p, '继续'), /审批/);
+  await engine.managerMessage(p, '确认'); await settled(engine);
+  const tasks = structuredClone(p.tasks);
+  p.status = 'blocked';
+  await assert.rejects(engine.managerMessage(p, '继续'), /审批/);
+  p.approvals.at(-1).status = 'superseded'; p.limits.calls = p.usage.calls || 1; p.usage.calls = p.limits.calls;
+  await assert.rejects(engine.managerMessage(p, '继续'), /预算/);
+  assert.deepEqual(p.tasks, tasks);
+  for (const text of ['继续', '请继续执行吧！', '@林策 继续当前任务', '重试']) assert(isResumeRequest(text));
+  for (const text of ['继续增加一个功能', '不要继续', '继续并提交', '模型为何不能继续']) assert(!isResumeRequest(text));
+});
+
+
+test('task recovery selects the exact interrupted direct task after restart, including the same employee', async t => {
+  const { store, engine, p } = await fixture(t), employee = store.state.employees[2];
+  engine.invokeProvider = async () => { throw new Error('模拟异常中断'); };
+  for (const goal of ['任务甲', '任务乙']) await assert.rejects(engine.directWork(p, employee, goal), /模拟异常/);
+  const tasks = p.tasks.filter(x => x.direct), ids = tasks.map(x => x.id);
+  tasks[1].status = 'running'; await store.save();
+  const restored = await new Store(store.dir).init(), resumed = new Engine(restored), project = restored.state.projects[0];
+  assert.equal(project.tasks.find(x => x.id === ids[1]).status, 'blocked');
+  let calls = 0;
+  resumed.invokeProvider = async (_c, prompt, options) => { calls++; assert.equal(options.taskId, ids[1]); assert.match(prompt, /接续当前任务/); return '已核对现有成果并完成任务乙'; };
+  await assert.rejects(resumed.resume(project), /多个直接任务/);
+  await assert.rejects(resumed.resume(project, undefined, 'missing'), /任务已变化/);
+  await resumed.resume(project, undefined, ids[1]);
+  assert.equal(calls, 1);
+  assert.equal(project.tasks.find(x => x.id === ids[0]).status, 'blocked');
+  assert.equal(project.tasks.find(x => x.id === ids[1]).status, 'done');
+  assert.equal(project.tasks.filter(x => x.direct).length, 2);
+  await assert.rejects(resumed.resume(project, undefined, ids[1]), /任务已变化/);
 });

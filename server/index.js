@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { Store, id } from './store.js';
 import { Engine } from './engine.js';
+import { isResumeRequest } from './planning.js';
 import { validateConnection, listModels, apiPresets } from './providers.js';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -93,7 +94,10 @@ const server = http.createServer(async (req, res) => {
         const p = engine.project(data.projectId);
         if (data.action === 'pause') await engine.pause(p);
         else if (data.action === 'cancel') await engine.pause(p, true);
-        else if (data.action === 'resume') await engine.resume(p);
+        else if (data.action === 'resume') await engine.resume(p, undefined, data.taskId);
+        else if (data.action === 'clear') await engine.clearProject(p.id, data.confirmed);
+        else if (data.action === 'deleteTask') await engine.deleteTask(p.id, data.taskId, data.confirmed);
+        else if (data.action === 'deleteApproval') await engine.deleteApproval(p.id, data.approvalId, data.confirmed);
         else if (data.action === 'submit') await engine.prepareSubmission(p);
         else if (data.action === 'rework') await engine.rework(p, data.taskId, data.note || '');
         else if (data.action === 'undo') await engine.undoDirect(p, data.taskId);
@@ -125,13 +129,20 @@ const server = http.createServer(async (req, res) => {
           const start = text.indexOf('@' + e.name);
           return start >= 0 && (!text[start + e.name.length + 1] || /[\s，。,:：!?！？]/.test(text[start + e.name.length + 1]));
         });
-        const e = mentioned ?? engine.employee(p, '产品经理'), c = engine.connection(e);
-        if (store.activity.has(e.id)) throw new Error('员工正在工作，请等待本次调用完成');
-        if (mentioned && e.role !== '产品经理') {
-          await engine.directWork(p, e, text);
+        const e = mentioned ?? engine.employee(p, '产品经理');
+        if (isResumeRequest(text)) {
+          await engine.resume(p, mentioned && e.role !== '产品经理' ? e.id : undefined);
         } else {
-          await engine.managerMessage(p, text.replace(/^@\S+\s+/, ''));
+          engine.connection(e);
+          if (store.activity.has(e.id)) throw new Error('员工正在工作，请等待本次调用完成');
+          if (mentioned && e.role !== '产品经理') {
+            await engine.directWork(p, e, text);
+          } else {
+            await engine.managerMessage(p, text.replace(/^@\S+\s+/, ''));
+          }
         }
+      } else if (path === '/api/workflow/rollback') {
+        await engine.rollbackWorkflow(engine.project(data.projectId), data.revisionId);
       } else if (path === '/api/task') {
         const p = engine.project(data.projectId); if (engine.active.has(p.id)) throw new Error('先暂停并等待执行停止，再修改任务');
         const t = p.tasks.find(t => t.id === data.taskId); if (!t) throw new Error('任务不存在');
@@ -151,7 +162,7 @@ const server = http.createServer(async (req, res) => {
         p.status = 'paused'; engine.message(p, '产品经理', `${t.name} 已调整；新方案需确认后继续。`);
       } else if (path === '/api/knowledge') {
         const p = engine.project(data.projectId); if (!String(data.text ?? '').trim()) throw new Error('知识不能为空');
-        p.knowledge.push({ id: id(), text: String(data.text), at: Date.now() }); engine.message(p, '产品经理', '项目共享知识已更新。');
+        p.knowledge.push({ id: id(), text: String(data.text), scope: 'project', at: Date.now() }); engine.message(p, '产品经理', '项目共享知识已更新。');
       } else if (path === '/api/settings') {
         for (const key of ['executionMinutes', 'idleMinutes', 'retries', 'reviewRounds', 'reportSeconds']) {
           const value = Number(data[key]); if (!Number.isFinite(value) || value < 1 || value > 100000) throw new Error('模板参数必须为正数'); store.state.settings[key] = value;

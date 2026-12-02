@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { isIP } from 'node:net';
 import { runApiTools } from './api-tools.js';
+import { readToolStream } from './tool-stream.js';
 
 export const apiPresets = [
   { id: 'custom', name: '自定义 / 中转服务', protocol: 'openai', baseUrl: '', model: '' },
@@ -104,8 +105,9 @@ export async function callProvider(connection, key, prompt, options = {}) {
     if (protocol === 'gemini') { suffix = `/models/${encodeURIComponent(connection.model)}:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`; payload = { systemInstruction: { parts: [{ text: systemPrompt }] }, contents: [{ role: 'user', parts: [{ text: prompt }] }] }; }
     if (options.payload) { payload = options.payload; suffix = options.suffix; }
     const response = await fetch(endpoint(connection, suffix), { method: 'POST', signal, redirect: 'error', headers: headers(connection, key), body: JSON.stringify(payload) });
-    if (!response.ok) throw new Error(`API 返回 HTTP ${response.status}。请检查地址、模型、额度与认证。`);
+    if (!response.ok) throw new Error(response.status === 504 ? 'API 返回 HTTP 504：网关等待上游响应超时；请核查服务端等待上限、模型响应时间与本轮上下文。此状态不能证明额度不足。' : `API 返回 HTTP ${response.status}。请检查服务状态及接入配置。`);
     if (options.payload) {
+      if ((response.headers.get('content-type') ?? '').includes('text/event-stream')) return { ...await readToolStream(response, protocol, options), __streamed: true };
       const raw = await response.text(); if (raw.length > 2_000_000) throw new Error('API 响应过大');
       const result = JSON.parse(raw); if (result.error) throw new Error('API 工具响应失败');
       options.onUsage?.(result.usage ?? result.usageMetadata); return result;

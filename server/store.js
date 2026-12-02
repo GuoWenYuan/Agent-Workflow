@@ -28,11 +28,11 @@ export class Store {
     }
     for (const p of this.state.projects) {
       for (const t of p.tasks) for (const o of t.fileOperations ?? []) for (const run of o.shellRuns ?? []) if (run.status === 'running') { run.status = 'interrupted'; run.finishedAt = Date.now(); }
-      for (const t of p.tasks) if (t.direct && t.status === 'running') { t.status = 'blocked'; t.stage = '程序中断，请核对改动后返工或撤销'; }
+      for (const t of p.tasks) if (t.direct && t.status === 'running') { t.status = 'blocked'; t.stage = '程序中断，可继续当前任务；先核对已保存改动'; }
       if (p.status === 'running' || p.status === 'planning') {
         p.status = 'paused';
         p.messages.push({ id: id(), actor: '系统', type: 'event', text: '程序已恢复。上次执行状态需要核对；不会自动重跑或重复提交。', at: Date.now() });
-        for (const t of p.tasks) if (t.status === 'running') t.status = 'blocked';
+        for (const t of p.tasks) if (t.status === 'running') { t.status = 'blocked'; if (!t.direct) p.resumeTaskId = t.id; }
       }
       for (const a of p.approvals) if (a.status === 'executing') { a.status = 'failed'; a.result = '程序中断。请先核对仓库状态，再准备新的审批。'; }
     }
