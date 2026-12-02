@@ -14,7 +14,7 @@ export function validatePlan(proposal, members) {
     if (typeof x.key !== 'string' || !x.key.trim() || keys.has(x.key)) throw new Error('任务标识缺失或重复');
     keys.add(x.key);
     for (const field of ['name', 'goal', 'method', 'acceptance']) if (typeof x[field] !== 'string' || !x[field].trim()) throw new Error('任务须包含名称、目标、实现方式和验收标准');
-    if (!Array.isArray(x.dependencies) || x.dependencies.some(d => typeof d !== 'string')) throw new Error('任务依赖须为标识列表');
+    if (!Array.isArray(x.dependencies) || x.dependencies.some(d => typeof d !== 'string')) throw new Error(`任务「${x.name}」的 dependencies 须为字符串标识数组，无依赖写 []，不能省略、使用 null、字符串或对象`);
     return { key: x.key, name: x.name, goal: x.goal, method: x.method, acceptance: x.acceptance, employeeId: employee.id, employeeName: employee.name, role: employee.role, dependencies: [...new Set(x.dependencies)] };
   });
   const ancestors = key => {

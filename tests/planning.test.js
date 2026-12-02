@@ -201,3 +201,36 @@ test('paused planning cannot accept a late proposal or silently start work', asy
   await assert.rejects(pending, /停止|aborted/); assert.equal(p.status, 'paused');
   assert(!p.tasks.some(t => t.managed)); assert.equal(engine.active.size, 0);
 });
+
+test('malformed real-model dependency shapes are corrected before any approval or dispatch', async t => {
+  const { engine, p, proposal, cwd } = await fixture(t); const original = engine.invokeProvider;
+  let repairCalls = 0;
+  engine.invokeProvider = async (c, prompt, options) => {
+    if (prompt.includes('修正刚才的任务计划')) {
+      repairCalls++; assert.match(prompt, /dependencies 须为字符串标识数组/);
+      assert.equal(p.tasks.filter(t => t.managed).length, 0);
+      assert.equal(p.approvals.filter(a => a.kind === 'plan').length, 0);
+      return JSON.stringify(proposal);
+    }
+    if (prompt.includes('最新用户消息：')) { const malformed = structuredClone(proposal); malformed.tasks[0].dependencies = null; return JSON.stringify(malformed); }
+    return original(c, prompt, options);
+  };
+  await engine.managerMessage(p, '最新任务');
+  assert.equal(repairCalls, 1); assert.equal(p.status, 'awaiting_start');
+  assert.equal(p.planningRequest.attempts.length, 2); assert.match(p.planningRequest.attempts[0].error, /dependencies/);
+  await assert.rejects(readFile(join(cwd, 'task.txt')), /ENOENT/);
+  await engine.managerMessage(p, '确认'); await settled(engine);
+  assert.equal(await readFile(join(cwd, 'task.txt'), 'utf8'), '任务编辑完成');
+});
+
+test('format correction is bounded and resume retries saved planning instead of approving a template', async t => {
+  const { engine, p, proposal } = await fixture(t); let calls = 0;
+  engine.invokeProvider = async () => { calls++; const bad = structuredClone(proposal); delete bad.tasks[0].dependencies; return JSON.stringify(bad); };
+  await assert.rejects(engine.managerMessage(p, '需要真实执行的最新任务'), /dependencies/);
+  assert.equal(calls, 3); assert.equal(p.status, 'blocked'); assert.equal(p.planningRequest.status, 'failed');
+  assert.equal(p.planningRequest.text, '需要真实执行的最新任务'); assert(!p.tasks.some(t => t.managed));
+  engine.invokeProvider = async (_c, prompt) => { assert.match(prompt, /最新用户消息：需要真实执行的最新任务/); return JSON.stringify(proposal); };
+  await engine.resume(p);
+  assert.equal(p.approvals.at(-1).kind, 'plan'); assert.equal(p.status, 'awaiting_start');
+  assert(!p.tasks.some(t => t.managed));
+});

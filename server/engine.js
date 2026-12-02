@@ -260,19 +260,37 @@ export class Engine {
       return this.decide(p.id, pending[0].id, 'approve', text);
     }
     const controller = new AbortController(); this.active.set(p.id, controller);
+    const previousStatus = p.status;
+    p.planningRequest = { text: this.store.redact(text), at: Date.now(), status: 'running', attempts: [] };
+    p.status = 'planning';
     try {
       this.message(p, this.employee(p, '产品经理').name, '正在结合最新群聊和群成员整理计划；确认后将实际派发任务。'); await this.save();
-      const output = await this.managerCall(p, `你是本群产品经理，负责规划、人员调配、进度和返工。\n项目目标：${p.goal}\n最新用户消息：${text}\n最近群聊（按时间，旧任务和旧建议不能覆盖最新需求）：${JSON.stringify(p.messages.slice(-16))}\n生效决定：${JSON.stringify(p.decisions)}\n已有任务及成果：${JSON.stringify(p.tasks.map(t => ({ name: t.name, status: t.status, report: t.report })))}\n可用群成员：${JSON.stringify(this.members(p).map(e => ({ id: e.id, name: e.name, role: e.role, instructions: e.instructions })))}\n只做规划，不执行文件修改和命令。普通问题输出 JSON {"kind":"reply","text":"回答"}；关键问题未明确时输出同格式提出问题。新任务或调整计划输出 JSON {"kind":"plan","summary":"目标范围、实现路线、假设和不包含的工作","tasks":[{"key":"唯一标识","name":"任务名称","employeeId":"群成员ID","goal":"具体目标","method":"实现方式","acceptance":"可验证验收标准","dependencies":["上游标识"]}]}。按最新需求拆解，可自由选择群内同角色员工和任务数量，不要求固定五阶段。须包含执行工程师实现、不同员工的独立 Reviewer 核查所有实现、依赖 Review 的交付准备。只列本次任务，不重跑历史任务。批准计划后常规架构与实现自动推进，重要方向变化用 REQUEST_DECISION，提交具体版本与最终验收由用户确认。仅输出完整 JSON。`, controller.signal);
+      let output = await this.managerCall(p, `你是本群产品经理，负责规划、人员调配、进度和返工。\n项目目标：${p.goal}\n最新用户消息：${text}\n最近群聊（按时间，旧任务和旧建议不能覆盖最新需求）：${JSON.stringify(p.messages.slice(-16))}\n生效决定：${JSON.stringify(p.decisions)}\n已有任务及成果：${JSON.stringify(p.tasks.map(t => ({ name: t.name, status: t.status, report: t.report })))}\n可用群成员：${JSON.stringify(this.members(p).map(e => ({ id: e.id, name: e.name, role: e.role, instructions: e.instructions })))}\n只做规划，不执行文件修改和命令。普通问题输出 JSON {"kind":"reply","text":"回答"}；关键问题未明确时输出同格式提出问题。新任务或调整计划输出 JSON {"kind":"plan","summary":"目标范围、实现路线、假设和不包含的工作","tasks":[{"key":"唯一标识","name":"任务名称","employeeId":"群成员ID","goal":"具体目标","method":"实现方式","acceptance":"可验证验收标准","dependencies":["上游标识"]}]}。每项任务必须提供 dependencies 字符串数组，无依赖写 []，依赖引用任务 key，不能使用 null、字符串或对象。按最新需求拆解，可自由选择群内同角色员工和任务数量，不要求固定五阶段。须包含执行工程师实现、不同员工的独立 Reviewer 核查所有实现、依赖 Review 的交付准备。只列本次任务，不重跑历史任务。批准计划后常规架构与实现自动推进，重要方向变化用 REQUEST_DECISION，提交具体版本与最终验收由用户确认。仅输出完整 JSON。`, controller.signal);
       if (controller.signal.aborted) throw new Error('规划已停止');
-      const proposal = parseProposal(output);
-      if (proposal.kind === 'reply' && typeof proposal.text === 'string') { this.message(p, this.employee(p, '产品经理').name, proposal.text, 'reply'); await this.save(); return; }
-      if (proposal.kind !== 'plan') throw new Error('未知规划结果，未创建任务');
-      const tasks = validatePlan(proposal, this.members(p));
+      let proposal, tasks;
+      const retries = Math.min(2, Math.max(0, Math.floor(p.taskLimits.retries ?? 2)));
+      for (let attempt = 0; ; attempt++) {
+        controller.signal.throwIfAborted();
+        const record = { at: Date.now(), output: this.store.redact(output) }; p.planningRequest.attempts.push(record);
+        try {
+          proposal = parseProposal(output);
+          if (proposal.kind === 'reply' && typeof proposal.text === 'string' && proposal.text.trim()) {
+            p.planningRequest.status = 'replied'; p.status = previousStatus; this.message(p, this.employee(p, '产品经理').name, proposal.text, 'reply'); await this.save(); return;
+          }
+          if (proposal.kind !== 'plan') throw new Error('未知规划结果，须返回 kind=plan 和 summary、tasks，或 kind=reply 和 text');
+          tasks = validatePlan(proposal, this.members(p)); break;
+        } catch (error) {
+          record.error = this.store.redact(error.message); await this.save();
+          if (attempt >= retries) throw error;
+          this.message(p, '产品经理', `任务计划格式校验未通过，正在修正（${attempt + 1}/${retries}）：${error.message}\n尚未批准或派发任何任务。`); await this.save();
+          output = await this.managerCall(p, `修正刚才的任务计划，仅返回完整 JSON，不执行文件或命令，不声称已经派发。\n用户原始需求：${text}\n校验错误：${error.message}\n原始结果：${this.store.redact(output)}\n群成员：${JSON.stringify(this.members(p).map(e => ({ id: e.id, name: e.name, role: e.role })))}\n格式：{"kind":"plan","summary":"范围、路线、假设","tasks":[{"key":"唯一字符串","name":"任务名称","employeeId":"群成员ID","goal":"目标","method":"实现方法","acceptance":"验收标准","dependencies":[]}]}。每项字段必填，dependencies 必须为字符串数组，引用已有任务 key，无依赖写 []。工程师实现后由独立 Reviewer 核查全部实现，交付依赖 Review，禁止循环。保留原始需求与有效方案，仅修正校验指出的问题；关键需求无法确定返回 {"kind":"reply","text":"需要明确的问题"}。`, controller.signal);
+        }
+      }
       for (const a of p.approvals) if (['pending', 'deferred'].includes(a.status) && ['start', 'plan', 'continue', 'submit', 'acceptance'].includes(a.kind)) a.status = 'superseded';
       const plan = { id: id(), summary: this.store.redact(proposal.summary), tasks: JSON.parse(this.store.redact(tasks)), at: Date.now() };
       this.approval(p, 'plan', '请确认产品经理任务计划', `${plan.summary}\n\n${plan.tasks.map(t => `${t.name} → ${t.employeeName}（${t.role}）\n目标：${t.goal}\n实现：${t.method}\n验收：${t.acceptance}\n依赖：${t.dependencies.join('、') || '无'}`).join('\n\n')}\n\n批准此版本后产品经理自主安排群成员、跟进和组织返工；重要方向变更、成果集成提交和最终验收分别确认。`, { plan });
-      p.status = 'awaiting_start'; await this.save();
-    } catch (error) { this.message(p, '产品经理', `规划未生效：${error.message}`); await this.save(); throw error; }
+      p.planningRequest.status = 'awaiting_approval'; p.status = 'awaiting_start'; await this.save();
+    } catch (error) { p.planningRequest.status = controller.signal.aborted ? 'stopped' : 'failed'; if (!controller.signal.aborted) p.status = 'blocked'; this.message(p, '产品经理', `规划未生效：${error.message}\n原始需求已保存，可点击“继续执行”重试规划；没有派发任务。`); await this.save(); throw error; }
     finally { this.active.delete(p.id); }
   }
   activatePlan(p, a) {
@@ -476,6 +494,7 @@ export class Engine {
   async resume(p) {
     if (this.active.has(p.id)) throw new Error('停止尚未完成，请稍后再继续');
     if (!['paused', 'blocked'].includes(p.status)) throw new Error('当前项目不能直接恢复');
+    if (p.planningRequest && ['failed', 'stopped', 'running'].includes(p.planningRequest.status)) return this.managerMessage(p, p.planningRequest.text);
     if (p.tasks.some(t => !this.store.state.employees.some(e => e.id === t.employeeId) && !['done', 'cancelled'].includes(t.status))) throw new Error('请先为负责人已删除的任务分配员工');
     if (!p.approvals.some(a => ['start', 'plan'].includes(a.kind) && a.status === 'approved')) {
       this.approval(p, 'start', '更新后的项目启动计划待确认', `目标：${p.goal}\n团队：${p.employeeIds.map(id => this.store.state.employees.find(e => e.id === id)?.name).filter(Boolean).join('、')}\n任务与实现方式：\n${p.tasks.map(t => `${t.name}：${t.method}`).join('\n')}\n批准后按更新后的负责人执行；成果版本与提交仍分别审批。`);
